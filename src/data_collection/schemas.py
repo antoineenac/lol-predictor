@@ -16,13 +16,18 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 
 class SummonerDTO(BaseModel):
-    """Réponse de /lol/summoner/v4/summoners/by-puuid/{puuid}."""
+    """Réponse de /lol/summoner/v4/summoners/by-puuid/{puuid}.
 
-    id: str = Field(description="Encrypted summoner ID")
-    accountId: str = Field(description="Encrypted account ID")
+    Note : Riot a progressivement retiré des champs pour la protection de la
+    vie privée. Les réponses récentes ne contiennent que puuid, profileIconId
+    et summonerLevel. Les champs id, accountId et name sont donc optionnels.
+    """
+
     puuid: str = Field(description="Encrypted PUUID")
-    name: str = Field(description="Summoner name")
-    profileIconId: int = Field(description="ID of the summoner icon")
+    id: Optional[str] = Field(default=None, description="Encrypted summoner ID (retiré récemment)")
+    accountId: Optional[str] = Field(default=None, description="Encrypted account ID (retiré récemment)")
+    name: Optional[str] = Field(default=None, description="Summoner name (retiré récemment)")
+    profileIconId: Optional[int] = Field(default=None, description="ID of the summoner icon")
     summonerLevel: int = Field(description="Summoner level")
 
 
@@ -31,14 +36,20 @@ class SummonerDTO(BaseModel):
 # ---------------------------------------------------------------------------
 
 class LeagueEntryDTO(BaseModel):
-    """Une entrée de ligue (rang) d'un joueur."""
+    """Une entrée de ligue (rang) d'un joueur.
 
-    leagueId: str = Field(description="League ID")
+    Note : les réponses récentes de League-V4 ne contiennent plus leagueId,
+    summonerId ni summonerName (retirés pour la vie privée) ; le joueur est
+    identifié par son puuid. Ces champs sont donc optionnels.
+    """
+
     queueType: str = Field(description="RANKED_SOLO_5x5, RANKED_FLEX_SR, etc.")
     tier: str = Field(description="IRON, BRONZE, SILVER, GOLD, PLATINUM, EMERALD, DIAMOND, MASTER, GRANDMASTER, CHALLENGER")
     rank: str = Field(description="IV, III, II, I (ou vide pour Master+)")
-    summonerId: str = Field(description="Encrypted summoner ID")
-    summonerName: str = Field(description="Summoner name (peut être vide)")
+    puuid: Optional[str] = Field(default=None, description="Encrypted PUUID")
+    leagueId: Optional[str] = Field(default=None, description="League ID (retiré récemment)")
+    summonerId: Optional[str] = Field(default=None, description="Encrypted summoner ID (retiré récemment)")
+    summonerName: Optional[str] = Field(default=None, description="Summoner name (retiré récemment)")
     leaguePoints: int = Field(description="LP dans la division")
     wins: int = Field(description="Nombre de victoires")
     losses: int = Field(description="Nombre de défaites")

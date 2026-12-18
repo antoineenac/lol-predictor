@@ -133,25 +133,35 @@ class RateLimiter:
         self._timestamps.append(now)
 
     def update_from_headers(self, headers: dict[str, str]) -> None:
-        """Ajuste la limite dynamiquement depuis les headers de réponse Riot.
+        """Ajuste la limite depuis les headers de réponse Riot.
 
-        Riot envoie : X-Rate-Limit-Type, X-App-Rate-Limit, X-App-Rate-Limit-Count
+        Riot envoie des limites au format "20:1,100:120" (requêtes:secondes)
+        dans X-App-Rate-Limit et X-Method-Rate-Limit. On retient le ratio
+        le plus strict (requêtes/seconde minimal), borné entre 1 et 20 req/s,
+        pour éviter les rafales suivies de longs blocages.
         """
-        # Exemple header : "X-App-Rate-Limit: 20:1,100:120"
-        app_limit = headers.get("X-App-Rate-Limit", "")
-        if app_limit:
-            # Parse le format "20:1,100:120" -> limite la plus stricte court terme
-            try:
-                first_limit = app_limit.split(",")[0]
-                count, window = first_limit.split(":")
-                new_max = int(count)
-                new_window = float(window)
-                if new_max != self.max_requests or new_window != self.window_seconds:
-                    logger.info(f"Rate limit ajusté: {new_max} req / {new_window}s")
-                    self.max_requests = new_max
-                    self.window_seconds = new_window
-            except (ValueError, IndexError):
-                pass  # Header dans un format inattendu, on garde la config actuelle
+        best_ratio: Optional[float] = None
+        for header_name in ("X-App-Rate-Limit", "X-Method-Rate-Limit"):
+            raw = headers.get(header_name, "")
+            if not raw:
+                continue
+            for segment in raw.split(","):
+                try:
+                    count, window = segment.strip().split(":")
+                    ratio = int(count) / float(window)
+                    if best_ratio is None or ratio < best_ratio:
+                        best_ratio = ratio
+                except (ValueError, ZeroDivisionError):
+                    continue
+
+        if best_ratio is not None:
+            # Borne entre 1 et 20 req/s : on ne monte jamais au-dessus de la
+            # limite dev standard, et on garde une fenêtre de 1s simple.
+            new_max = int(max(1, min(20, best_ratio)))
+            if new_max != self.max_requests:
+                logger.info(f"Rate limit ajusté: {new_max} req/s (header Riot)")
+                self.max_requests = new_max
+                self.window_seconds = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +364,74 @@ class RiotAPIClient:
         return self._request("GET", url, params=params)
 
     # ------------------------------------------------------------------
+    # Endpoints — Account-V1 (résolution Pseudo#TAG → PUUID)
+    # ------------------------------------------------------------------
+
+    def get_account_by_riot_id(
+        self,
+        game_name: str,
+        tag_line: str,
+        platform: Optional[Platform] = None,
+    ) -> dict[str, Any]:
+        """Résout un Riot ID (Pseudo#TAG) en compte (PUUID) via Account-V1.
+
+        C'est la méthode recommandation pour retrouver un joueur par son pseudo :
+        l'endpoint Summoner-V4 by-name est restreint pour les nouvelles apps.
+
+        Args:
+            game_name: Le pseudo (partie avant le #).
+            tag_line: Le tag (partie après le #, ex: "EUW").
+            platform: Plateforme (pour déterminer le cluster régional).
+
+        Returns:
+            Dict avec puuid, gameName, tagLine.
+        """
+        platform = platform or self.platform
+        cluster = self._cluster_for_platform(platform)
+        url = (
+            f"{self._regional_url(cluster)}/riot/account/v1/accounts/"
+            f"by-riot-id/{game_name}/{tag_line}"
+        )
+        return self._get(url)
+
+    def get_puuid_by_riot_id(
+        self,
+        riot_id: str,
+        platform: Optional[Platform] = None,
+    ) -> str:
+        """Raccourci : "Pseudo#TAG" → PUUID.
+
+        Args:
+            riot_id: Riot ID complet au format "Pseudo#TAG".
+            platform: Plateforme (défaut: celle du client).
+
+        Returns:
+            Le PUUID du joueur.
+
+        Raises:
+            ValueError: Si le format du Riot ID est invalide.
+            NotFoundError: Si le joueur n'existe pas.
+        """
+        if "#" not in riot_id:
+            raise ValueError(f"Riot ID invalide (format attendu: Pseudo#TAG): {riot_id}")
+        game_name, tag_line = riot_id.rsplit("#", 1)
+        account = self.get_account_by_riot_id(game_name, tag_line, platform)
+        return account["puuid"]
+
+    def get_summoner_by_riot_id(
+        self,
+        riot_id: str,
+        platform: Optional[Platform] = None,
+    ) -> dict[str, Any]:
+        """Combine Account-V1 + Summoner-V4 : "Pseudo#TAG" → infos summoner.
+
+        Remplace get_summoner_by_name (endpoint restreint pour les nouvelles apps).
+        """
+        platform = platform or self.platform
+        puuid = self.get_puuid_by_riot_id(riot_id, platform)
+        return self.get_summoner_by_puuid(puuid, platform)
+
+    # ------------------------------------------------------------------
     # Endpoints — Summoner-V4
     # ------------------------------------------------------------------
 
@@ -367,7 +445,9 @@ class RiotAPIClient:
             platform: Plateforme (défaut: celle du client).
 
         Returns:
-            Dict avec id, accountId, puuid, name, profileIconId, summonerLevel.
+            Dict avec id, accountId, puuid, profileIconId, summonerLevel.
+            Note: le champ "name" peut être absent (retiré par Riot pour
+            la protection de la vie privée).
         """
         platform = platform or self.platform
         url = f"{self._platform_url(platform)}/lol/summoner/v4/summoners/by-puuid/{puuid}"
@@ -376,15 +456,20 @@ class RiotAPIClient:
     def get_summoner_by_name(
         self, summoner_name: str, platform: Optional[Platform] = None
     ) -> dict[str, Any]:
-        """Récupère les infos d'un summoner par son nom (pseudo + tag).
+        """Récupère les infos d'un summoner par son nom.
 
-        Args:
-            summoner_name: Nom du summoner (format: "Pseudo#TAG" ou ancien format "Pseudo").
-            platform: Plateforme (défaut: celle du client).
-
-        Returns:
-            Dict avec les infos du summoner.
+        .. deprecated::
+            Riot restreint cet endpoint pour les nouvelles applications
+            (retourne 403). Utilisez get_summoner_by_riot_id() à la place,
+            qui passe par Account-V1.
         """
+        import warnings
+        warnings.warn(
+            "get_summoner_by_name est restreint par Riot pour les nouvelles apps "
+            "(403). Utilisez get_summoner_by_riot_id('Pseudo#TAG') à la place.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         platform = platform or self.platform
         url = f"{self._platform_url(platform)}/lol/summoner/v4/summoners/by-name/{summoner_name}"
         return self._get(url)

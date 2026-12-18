@@ -283,25 +283,26 @@ class MatchCollector:
             game_creation_timestamp=match_info.get("gameCreation", 0),
         )
 
-    def process_match(self, match_id: str) -> bool:
+    def process_match(self, match_id: str) -> Optional[list[str]]:
         """Traite un match complet : sauvegarde brute + enrichissement joueurs.
 
         Returns:
-            True si le match a été traité avec succès, False sinon.
+            La liste des PUUIDs des participants si le match a été traité
+            avec succès, None sinon (ignoré ou erreur).
         """
         if match_id in self.checkpoint.processed_match_ids:
             logger.debug(f"Match {match_id} déjà traité, skip")
-            return True
+            return None
 
         try:
             # 1. Récupère les données brutes du match
             match_data = self.client.get_match(match_id, self.platform)
             match = MatchDTO(**match_data)
 
-            # Vérifie que c'est bien un match ranked soloQ
+            # Vérifie que c'est bien un match de la file visée
             if match.info.queueId != self.queue_id:
                 logger.debug(f"Match {match_id} ignoré (queue {match.info.queueId} != {self.queue_id})")
-                return False
+                return None
 
             # 2. Sauvegarde brute
             save_match_raw(match_data, match_id)
@@ -321,20 +322,20 @@ class MatchCollector:
                 f"({self.checkpoint.total_matches_collected} total) "
                 f"- {match.info.gameMode} {match.info.duration_minutes:.0f}min"
             )
-            return True
+            return [p.get("puuid", "") for p in match_data["info"]["participants"]]
 
         except NotFoundError:
             logger.warning(f"Match {match_id} introuvable (peut-être supprimé)")
             self.checkpoint.failed_match_ids.append(match_id)
-            return False
+            return None
         except RiotAPIError as e:
             logger.error(f"Erreur API sur match {match_id}: {e}")
             self.checkpoint.failed_match_ids.append(match_id)
-            return False
+            return None
         except Exception as e:
-            logger.error(f"Erreur inattendue sur match {match_id}: {e}")
+            logger.error(f"Erreur inattendue sur match {match_id}: {type(e).__name__}: {e}")
             self.checkpoint.failed_match_ids.append(match_id)
-            return False
+            return None
 
     def collect_from_summoner(self, puuid: str, max_new_matches: int) -> int:
         """Collecte les matchs récents d'un summoner.
@@ -346,7 +347,8 @@ class MatchCollector:
         if not summoner:
             return 0
 
-        logger.info(f"Collecte pour {summoner.name} (niveau {summoner.summonerLevel})")
+        display_name = summoner.name or puuid[:12]
+        logger.info(f"Collecte pour {display_name} (niveau {summoner.summonerLevel})")
 
         try:
             match_ids = self.client.get_match_ids_by_puuid(
@@ -356,7 +358,7 @@ class MatchCollector:
                 queue=self.queue_id,
             )
         except RiotAPIError as e:
-            logger.error(f"Impossible de récupérer les matchs de {summoner.name}: {e}")
+            logger.error(f"Impossible de récupérer les matchs de {display_name}: {e}")
             return 0
 
         new_matches = 0
@@ -366,23 +368,20 @@ class MatchCollector:
             if match_id in self.checkpoint.processed_match_ids:
                 continue
 
-            if self.process_match(match_id):
+            participant_puuids = self.process_match(match_id)
+            if participant_puuids is not None:
                 new_matches += 1
                 max_new_matches -= 1
+
+                # Explore les participants pour la collecte récursive
+                # (réutilise les données déjà fetchées, pas de double appel API)
+                for p_puuid in participant_puuids:
+                    if p_puuid and p_puuid not in self.checkpoint.summoner_queue:
+                        self.checkpoint.summoner_queue.append(p_puuid)
 
                 # Checkpoint périodique
                 if self.checkpoint.total_matches_collected % CHECKPOINT_INTERVAL == 0:
                     save_checkpoint(self.checkpoint)
-
-            # Ajoute les participants à la file pour exploration récursive
-            try:
-                match_data = self.client.get_match(match_id, self.platform)
-                for p in match_data.get("info", {}).get("participants", []):
-                    p_puuid = p.get("puuid", "")
-                    if p_puuid and p_puuid not in self.checkpoint.summoner_queue:
-                        self.checkpoint.summoner_queue.append(p_puuid)
-            except RiotAPIError:
-                pass  # Match déjà sauvegardé, pas grave si on ne peut pas relire
 
         return new_matches
 
@@ -461,6 +460,12 @@ def main() -> None:
         help="PUUIDs de départ séparés par des virgules",
     )
     parser.add_argument(
+        "--seed-riot-ids",
+        type=str,
+        default="",
+        help='Riot IDs de départ ("Pseudo#TAG") séparés par des virgules — résolus en PUUIDs via Account-V1',
+    )
+    parser.add_argument(
         "--seed-file",
         type=str,
         default=str(SEEDS_FILE),
@@ -507,19 +512,24 @@ def main() -> None:
     seed_file = Path(args.seed_file) if args.seed_file else None
     seed_puuids = load_seed_summoners(seed_file, seed_puuids)
 
-    if not seed_puuids:
+    platform = Platform[args.platform]
+
+    # Résout les Riot IDs en PUUIDs (nécessite le client, donc après sa création)
+    riot_ids = []
+    if args.seed_riot_ids:
+        riot_ids = [r.strip() for r in args.seed_riot_ids.split(",") if r.strip()]
+
+    if not seed_puuids and not riot_ids:
         logger.error(
             "Aucun summoner seed fourni !\n"
-            "Utilise --seed-puuids <puuid1,puuid2> ou crée configs/seed_summoners.txt\n"
-            "Pour trouver ton PUUID : utilise get_summoner_by_name() dans un notebook."
+            "Utilise --seed-riot-ids \"Pseudo#TAG\" (recommandé), --seed-puuids <puuid1,puuid2> "
+            "ou crée configs/seed_summoners.txt"
         )
         sys.exit(1)
 
-    platform = Platform[args.platform]
-
     if args.dry_run:
         logger.info("Mode DRY RUN — aucune requête API ne sera effectuée")
-        logger.info(f"  Seeds: {len(seed_puuids)} summoners")
+        logger.info(f"  Seeds: {len(seed_puuids)} PUUIDs + {len(riot_ids)} Riot IDs")
         logger.info(f"  Plateforme: {platform.value}")
         logger.info(f"  File: {QUEUE_NAMES.get(args.queue, args.queue)}")
         logger.info(f"  Objectif: {args.max_matches} matchs")
@@ -532,6 +542,18 @@ def main() -> None:
         logger.error(str(e))
         logger.error("Crée un fichier .env avec RIOT_API_KEY=ta-cle (voir .env.example)")
         sys.exit(1)
+
+    # Résout les Riot IDs en PUUIDs
+    if riot_ids:
+        logger.info(f"Résolution de {len(riot_ids)} Riot IDs en PUUIDs...")
+        for riot_id in riot_ids:
+            try:
+                puuid = client.get_puuid_by_riot_id(riot_id, platform)
+                if puuid not in seed_puuids:
+                    seed_puuids.append(puuid)
+                logger.info(f"  {riot_id} -> {puuid[:12]}...")
+            except RiotAPIError as e:
+                logger.error(f"  {riot_id}: impossible à résoudre ({e})")
 
     collector = MatchCollector(
         client=client,
