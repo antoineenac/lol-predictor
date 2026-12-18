@@ -1,0 +1,11 @@
+# Seed Summoners — PUUIDs de départ pour la collecte
+#
+# Une ligne par PUUID. Les lignes commençant par # sont des commentaires.
+#
+# Comment trouver un PUUID :
+#   1. Via l'API : get_summoner_by_name("Pseudo#TAG") -> champ "puuid"
+#   2. Via des sites comme lolalytics.com ou op.gg (outils dev)
+#
+# Exemples (remplace par de vrais PUUIDs) :
+# puuid-exemple-1-xxxx-xxxx-xxxx
+# puuid-exemple-2-xxxx-xxxx-xxxx
