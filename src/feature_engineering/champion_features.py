@@ -116,12 +116,87 @@ def build_team_composition_features(matches: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def compute_matchup_winrates(
+    matches: pd.DataFrame,
+    min_games: int = 3,
+) -> pd.DataFrame:
+    """Calcule le winrate de chaque champion CONTRE son vis-à-vis (même rôle).
+
+    Pour un match M à l'instant T et un rôle r :
+    - blue_{r}_matchup_winrate = winrate du champion blue de r CONTRE le
+      champion red de r, sur les matchs strictement antérieurs à T où ce
+      duo precise (champion, adversaire) s'est rencontre.
+    - red_{r}_matchup_winrate = l'inverse (winrate du champion red contre
+      le champion blue).
+    - *_matchup_games = nombre de rencontres anterieures (fiabilite).
+
+    Si moins de `min_games` rencontres anterieures, la valeur est NaN
+    (imputation neutre a 0.5 faite par le pipeline).
+
+    Un matchup_winrate eleve (ex: 0.70 avec 10 games) indique un counterpick.
+    """
+    df = matches.sort_values("game_creation_timestamp").reset_index(drop=True)
+
+    roles = ("top", "jungle", "middle", "bottom", "utility")
+    # Historique : (champion_id, opponent_id) -> liste de (timestamp, win du champion)
+    matchup_history: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+
+    records = []
+    for row in df.itertuples(index=False):
+        current_ts = row.game_creation_timestamp
+        blue_win = row.blue_win
+        record = {"match_id": row.match_id}
+
+        for role in roles:
+            blue_champ = getattr(row, f"blue_{role}_champion_id", None)
+            red_champ = getattr(row, f"red_{role}_champion_id", None)
+            if blue_champ is None or red_champ is None or pd.isna(blue_champ) or pd.isna(red_champ):
+                continue
+            blue_champ, red_champ = int(blue_champ), int(red_champ)
+
+            # Winrate du champion blue contre le champion red
+            past_blue = [w for ts, w in matchup_history[(blue_champ, red_champ)] if ts < current_ts]
+            # Winrate du champion red contre le champion blue
+            past_red = [w for ts, w in matchup_history[(red_champ, blue_champ)] if ts < current_ts]
+
+            record[f"blue_{role}_matchup_winrate"] = (
+                sum(past_blue) / len(past_blue) if len(past_blue) >= min_games else None
+            )
+            record[f"red_{role}_matchup_winrate"] = (
+                sum(past_red) / len(past_red) if len(past_red) >= min_games else None
+            )
+            record[f"blue_{role}_matchup_games"] = len(past_blue)
+            record[f"red_{role}_matchup_games"] = len(past_red)
+
+        records.append(record)
+
+        # Met a jour l'historique APRES calcul (leakage-free)
+        for role in roles:
+            blue_champ = getattr(row, f"blue_{role}_champion_id", None)
+            red_champ = getattr(row, f"red_{role}_champion_id", None)
+            if blue_champ is None or red_champ is None or pd.isna(blue_champ) or pd.isna(red_champ):
+                continue
+            blue_champ, red_champ = int(blue_champ), int(red_champ)
+            matchup_history[(blue_champ, red_champ)].append((current_ts, blue_win))
+            matchup_history[(red_champ, blue_champ)].append((current_ts, 1 - blue_win))
+
+    matchups_df = pd.DataFrame(records)
+    wr_cols = [c for c in matchups_df.columns if c.endswith("_matchup_winrate")]
+    if wr_cols:
+        coverage = matchups_df[wr_cols].notna().mean().mean()
+        logger.info(f"Matchups calcules — couverture: {coverage:.1%} des slots (min_games={min_games})")
+    return matchups_df
+
+
 def build_champion_features(
     matches: pd.DataFrame,
     min_games_for_winrate: int = 5,
+    min_games_for_matchup: int = 3,
 ) -> pd.DataFrame:
-    """Pipeline features champions complet."""
+    """Pipeline features champions complet : winrates globaux + matchups."""
     df = build_team_composition_features(matches)
     winrates = compute_champion_winrates(df, min_games=min_games_for_winrate)
     df = df.merge(winrates, on="match_id", how="left")
+    matchups = compute_matchup_winrates(df, min_games=min_games_for_matchup)
+    df = df.merge(matchups, on="match_id", how="left")
     return df

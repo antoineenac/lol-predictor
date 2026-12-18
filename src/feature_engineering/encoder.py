@@ -78,11 +78,64 @@ def _format_player_line(
     return f"  - {role_fr}: {champion_name} — {rank_str}, {mastery_str}{exp_str}"
 
 
-def format_match_prompt(match: dict) -> str:
+# Features structurées injectées dans le prompt (option B) : les signaux
+# différentiels les plus informatifs + les matchups par rôle. Un JSON compact
+# est préférable à du texte pour les valeurs exactes.
+STRUCTURED_FEATURE_KEYS = [
+    "diff_rank_score_mean",
+    "diff_mastery_level_mean",
+    "diff_hist_winrate_mean",
+    "diff_hist_avg_kda_mean",
+    "diff_hist_champion_games_mean",
+    "diff_unranked_count",
+]
+
+
+def build_structured_features_block(match: dict) -> str:
+    """Construit le bloc JSON compact des features clés pour le prompt (option B).
+
+    Inclut les features différentielles principales et les matchups par rôle
+    (winrate du champion contre son vis-à-vis). Les valeurs manquantes sont
+    omises pour garder le bloc dense.
+    """
+    features: dict[str, float] = {}
+
+    for key in STRUCTURED_FEATURE_KEYS:
+        value = match.get(key)
+        if value is not None and not pd.isna(value):
+            features[key] = round(float(value), 3)
+
+    # Matchups par rôle : avantage du champion blue contre son vis-à-vis
+    matchups: dict[str, float] = {}
+    for role in ("top", "jungle", "middle", "bottom", "utility"):
+        blue_wr = match.get(f"blue_{role}_matchup_winrate")
+        red_wr = match.get(f"red_{role}_matchup_winrate")
+        games = match.get(f"blue_{role}_matchup_games")
+        if blue_wr is not None and not pd.isna(blue_wr) and games:
+            matchups[role] = round(float(blue_wr), 3)
+        elif red_wr is not None and not pd.isna(red_wr) and match.get(f"red_{role}_matchup_games"):
+            # Si seul le côté red a de l'historique, on inverse pour garder
+            # une convention unique : winrate du champion blue du rôle.
+            matchups[role] = round(1.0 - float(red_wr), 3)
+
+    block: dict[str, object] = {}
+    if features:
+        block["differential_features"] = features
+    if matchups:
+        block["blue_matchup_winrate_by_role"] = matchups
+
+    if not block:
+        return ""
+    return json.dumps(block, ensure_ascii=False, separators=(",", ":"))
+
+
+def format_match_prompt(match: dict, include_structured: bool = True) -> str:
     """Formate un match en prompt texte pour le modèle JEV.
 
     Args:
         match: Ligne du dataset (dict) issue du pipeline de features.
+        include_structured: Si True (option B), ajoute un bloc JSON compact
+            des features différentielles clés et des matchups par rôle.
 
     Returns:
         Prompt texte structuré décrivant le match.
@@ -114,6 +167,15 @@ def format_match_prompt(match: dict) -> str:
             lines.append(f"  -> Winrate récent moyen des joueurs : {winrate_mean:.0%}")
         lines.append("")
 
+    if include_structured:
+        structured_block = build_structured_features_block(match)
+        if structured_block:
+            lines += [
+                "Features clés (valeurs exactes, différentielles = bleu - rouge) :",
+                structured_block,
+                "",
+            ]
+
     lines.append(
         "Quelle équipe va gagner ce match ? Réponds uniquement par "
         "une probabilité pour chaque équipe."
@@ -121,13 +183,13 @@ def format_match_prompt(match: dict) -> str:
     return "\n".join(lines)
 
 
-def format_training_example(match: dict) -> dict:
+def format_training_example(match: dict, include_structured: bool = True) -> dict:
     """Formate un exemple d'entraînement pour le fine-tuning JEV.
 
     Returns:
         Dict avec "input" (prompt), "output" (distribution cible) et "winner".
     """
-    prompt = format_match_prompt(match)
+    prompt = format_match_prompt(match, include_structured=include_structured)
     blue_win = bool(match.get("blue_win", 0))
     return {
         "input": prompt,
@@ -143,6 +205,7 @@ def export_jev_dataset(
     dataset: pd.DataFrame,
     output_path: Path,
     include_features: bool = True,
+    include_structured: bool = True,
 ) -> int:
     """Exporte le dataset au format JSONL pour le fine-tuning JEV.
 
@@ -151,6 +214,8 @@ def export_jev_dataset(
         output_path: Chemin du fichier JSONL de sortie.
         include_features: Si True, ajoute les features numériques dans
             le prompt (en plus de la description texte).
+        include_structured: Si True (option B), injecte le bloc JSON de
+            features clés dans le prompt.
 
     Returns:
         Nombre d'exemples exportés.
@@ -158,7 +223,7 @@ def export_jev_dataset(
     count = 0
     with open(output_path, "w", encoding="utf-8") as f:
         for row in dataset.to_dict(orient="records"):
-            example = format_training_example(row)
+            example = format_training_example(row, include_structured=include_structured)
 
             if include_features:
                 # Ajoute un bloc de features numériques structurées

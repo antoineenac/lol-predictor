@@ -179,7 +179,9 @@ def run_pipeline(
     dataset.to_parquet(full_path, index=False)
 
     ml_path = output_dir / "match_dataset.parquet"
-    ml_dataset = dataset[["match_id", "blue_win"] + feature_cols]
+    # game_creation_timestamp est conserve pour permettre les splits temporels
+    # (colonne technique, exclue des features par les scripts d'entraînement)
+    ml_dataset = dataset[["match_id", "blue_win", "game_creation_timestamp"] + feature_cols]
     ml_dataset.to_parquet(ml_path, index=False)
 
     # CSV pour inspection rapide

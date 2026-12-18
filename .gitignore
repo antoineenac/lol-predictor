@@ -31,8 +31,8 @@ data/external/
 !configs/*.json
 !src/**/*.json
 
-# Models (trop volumineux)
-models/
+# Models (trop volumineux) — racine uniquement, pas src/models/
+/models/
 *.pt
 *.pth
 *.bin
