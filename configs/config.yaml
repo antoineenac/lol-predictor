@@ -1,0 +1,109 @@
+# Configuration principale — LoL Match Predictor
+
+# --- Données ---
+data:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  external_dir: "data/external"
+  
+  collection:
+    region: "EUW1"           # Région par défaut
+    platform: "euw1"         # Plateforme API
+    regional_cluster: "europe"  # Cluster pour Match-V5
+    max_matches_per_summoner: 20
+    request_delay_seconds: 0.1  # Délai entre requêtes (rate limiting)
+    checkpoint_interval: 50      # Sauvegarde tous les N matchs
+
+# --- Features ---
+features:
+  player:
+    historical_matches: 10     # Nb de matchs pour KDA/winrate historique
+    include_mastery: true
+    include_rank: true
+  
+  champion:
+    include_winrate: true
+    include_pickrate: true
+    include_synergy: true
+    include_counter: true
+  
+  contextual:
+    include_patch: true
+    include_side: true
+    include_role: true
+
+# --- Baseline (XGBoost/LightGBM) ---
+baseline:
+  model: "xgboost"           # ou "lightgbm"
+  
+  xgboost:
+    n_estimators: 500
+    max_depth: 6
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+    random_state: 42
+  
+  lightgbm:
+    n_estimators: 500
+    max_depth: 6
+    learning_rate: 0.05
+    num_leaves: 31
+    random_state: 42
+  
+  training:
+    test_size: 0.2
+    val_size: 0.1
+    random_state: 42
+    temporal_split: true      # Split temporel pour éviter le leakage
+
+# --- Modèle JEV ---
+jev:
+  base_model: "Qwen/Qwen2.5-3B"  # Modèle de base HuggingFace
+  
+  lora:
+    r: 16
+    lora_alpha: 32
+    lora_dropout: 0.05
+    target_modules:
+      - "q_proj"
+      - "v_proj"
+      - "k_proj"
+      - "o_proj"
+  
+  training:
+    batch_size: 4
+    gradient_accumulation_steps: 4
+    learning_rate: 2.0e-4
+    num_epochs: 3
+    warmup_ratio: 0.1
+    logging_steps: 10
+    save_steps: 500
+    output_dir: "models/jev-finetuned"
+  
+  loss:
+    type: "listwise"          # ou "pointwise", "kl_regularized"
+    kl_penalty_weight: 0.1
+    temperature: 1.0
+  
+  data:
+    max_seq_length: 1024
+    input_format: "text"      # "text" ou "embeddings"
+
+# --- Évaluation ---
+evaluation:
+  metrics:
+    - "accuracy"
+    - "log_loss"
+    - "brier_score"
+    - "auc_roc"
+    - "calibration_curve"
+  
+  calibration:
+    n_bins: 10
+    strategy: "uniform"       # ou "quantile"
+
+# --- MLflow ---
+mlflow:
+  tracking_uri: "./mlruns"
+  experiment_name: "lol-match-predictor"

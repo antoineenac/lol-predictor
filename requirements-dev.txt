@@ -1,0 +1,18 @@
+# Tests
+pytest>=7.4.0
+pytest-cov>=4.1.0
+pytest-mock>=3.12.0
+
+# Linting & formatting
+black>=23.12.0
+ruff>=0.1.8
+mypy>=1.7.0
+
+# Notebooks
+jupyter>=1.0.0
+ipykernel>=6.27.0
+notebook>=7.0.0
+
+# Documentation
+mkdocs>=1.5.0
+mkdocs-material>=9.5.0

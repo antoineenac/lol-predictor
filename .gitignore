@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.env
+.venv
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Data (trop volumineux pour Git)
+data/raw/
+data/processed/
+data/external/
+*.parquet
+*.csv
+*.json
+!configs/*.json
+!src/**/*.json
+
+# Models (trop volumineux)
+models/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+
+# Logs
+logs/
+*.log
+mlruns/
+wandb/
+
+# Build
+build/
+dist/
+*.egg-info/
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# Temp
+tmp/
+temp/
+*.tmp
