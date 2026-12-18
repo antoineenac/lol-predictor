@@ -186,12 +186,31 @@ class TestRateLimiter:
         assert elapsed >= 0.4  # A attendu la fenêtre
 
     def test_updates_from_headers(self):
-        """Le rate limiter s'ajuste depuis les headers Riot."""
+        """Le rate limiter retient le ratio le plus strict des headers Riot."""
         limiter = RateLimiter(max_requests=20, window_seconds=1.0)
-        headers = {"X-App-Rate-Limit": "10:1,100:120"}
+        # Format Riot : "requêtes:secondes" — ici 20:1 et 100:120
+        # Ratios : 20 req/s et 0.83 req/s -> le plus strict est 0.83 -> borné à 1 req/s
+        headers = {"X-App-Rate-Limit": "20:1,100:120"}
         limiter.update_from_headers(headers)
-        assert limiter.max_requests == 10
+        assert limiter.max_requests == 1
         assert limiter.window_seconds == 1.0
+
+    def test_updates_from_headers_keeps_strictest(self):
+        """Entre plusieurs limites, la plus conservative l'emporte."""
+        limiter = RateLimiter(max_requests=20, window_seconds=1.0)
+        headers = {
+            "X-App-Rate-Limit": "100:120",   # 0.83 req/s
+            "X-Method-Rate-Limit": "20:1",   # 20 req/s
+        }
+        limiter.update_from_headers(headers)
+        assert limiter.max_requests == 1  # min(0.83, 20) borné à 1
+
+    def test_updates_from_headers_capped_at_20(self):
+        """On ne monte jamais au-dessus de 20 req/s."""
+        limiter = RateLimiter(max_requests=5, window_seconds=1.0)
+        headers = {"X-App-Rate-Limit": "1000:10"}  # 100 req/s
+        limiter.update_from_headers(headers)
+        assert limiter.max_requests == 20
 
 
 # ---------------------------------------------------------------------------
