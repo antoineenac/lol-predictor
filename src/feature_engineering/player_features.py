@@ -19,17 +19,26 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 TIER_NUMERIC = {
-    "IRON": 0, "BRONZE": 1, "SILVER": 2, "GOLD": 3,
-    "PLATINUM": 4, "EMERALD": 5, "DIAMOND": 6,
-    "MASTER": 7, "GRANDMASTER": 8, "CHALLENGER": 9,
+    "IRON": 0,
+    "BRONZE": 1,
+    "SILVER": 2,
+    "GOLD": 3,
+    "PLATINUM": 4,
+    "EMERALD": 5,
+    "DIAMOND": 6,
+    "MASTER": 7,
+    "GRANDMASTER": 8,
+    "CHALLENGER": 9,
 }
 DIVISION_NUMERIC = {"IV": 0, "III": 1, "II": 2, "I": 3}
 
 
 try:
     from .context_io import load_player_contexts as _load_contexts
+    from .elo_features import compute_elo_features
 except ImportError:
     from context_io import load_player_contexts as _load_contexts
+    from elo_features import compute_elo_features
 
 
 def load_player_contexts(players_dir: Path) -> pd.DataFrame:
@@ -115,18 +124,15 @@ def compute_historical_features(
             features["hist_avg_kills"] = sum(h["kills"] for h in recent) / len(recent)
             features["hist_avg_deaths"] = sum(h["deaths"] for h in recent) / len(recent)
             features["hist_avg_assists"] = sum(h["assists"] for h in recent) / len(recent)
-            kdas = [
-                (h["kills"] + h["assists"]) / max(1, h["deaths"])
-                for h in recent
-            ]
+            kdas = [(h["kills"] + h["assists"]) / max(1, h["deaths"]) for h in recent]
             features["hist_avg_kda"] = sum(kdas) / len(kdas)
             features["hist_avg_cs"] = sum(h["cs"] for h in recent) / len(recent)
             # Expérience sur le champion actuel
             champ_games = [h for h in past if h["champion_id"] == row.champion_id]
             features["hist_champion_games"] = len(champ_games)
             if champ_games:
-                features["hist_champion_winrate"] = (
-                    sum(h["win"] for h in champ_games) / len(champ_games)
+                features["hist_champion_winrate"] = sum(h["win"] for h in champ_games) / len(
+                    champ_games
                 )
             else:
                 features["hist_champion_winrate"] = None
@@ -147,16 +153,18 @@ def compute_historical_features(
         records.append(features)
 
         # Ajoute le match courant à l'historique APRÈS calcul des features
-        history[puuid].append({
-            "timestamp": current_ts,
-            "win": int(row.win),
-            "kills": row.kills,
-            "deaths": row.deaths,
-            "assists": row.assists,
-            "cs": row.cs,
-            "role": row.team_position,
-            "champion_id": row.champion_id,
-        })
+        history[puuid].append(
+            {
+                "timestamp": current_ts,
+                "win": int(row.win),
+                "kills": row.kills,
+                "deaths": row.deaths,
+                "assists": row.assists,
+                "cs": row.cs,
+                "role": row.team_position,
+                "champion_id": row.champion_id,
+            }
+        )
 
     features_df = pd.DataFrame(records)
     logger.info(
@@ -187,19 +195,42 @@ def build_player_features(
 
     # Mastery (déjà dans le contexte, on normalise juste)
     df["mastery_level"] = df["champion_mastery_level"].fillna(0)
-    df["mastery_points_log"] = df["champion_mastery_points"].fillna(0).clip(lower=0).apply(math.log1p)
+    df["mastery_points_log"] = (
+        df["champion_mastery_points"].fillna(0).clip(lower=0).apply(math.log1p)
+    )
 
     # Features historiques sans leakage
     hist_df = compute_historical_features(df, window=history_window)
     df = df.merge(hist_df, on=["puuid", "match_id"], how="left")
 
+    # Rating Elo glissant — reconstruit depuis les matchs strictement
+    # antérieurs (alternative rigorous au rang snapshot, qui est une
+    # valeur *actuelle* et donc leakée pour les vieux matchs)
+    elo_df = compute_elo_features(df)
+    df = df.merge(elo_df, on=["puuid", "match_id"], how="left")
+
     # Colonnes de features finales (pre-match uniquement)
     feature_cols = [
-        "puuid", "match_id", "team_id", "team_position", "champion_id",
-        "rank_score", "rank_tier_numeric", "rank_lp", "is_unranked",
-        "mastery_level", "mastery_points_log",
-        "has_history", "history_count",
-        "hist_winrate", "hist_avg_kda", "hist_avg_cs",
-        "hist_champion_games", "hist_champion_winrate", "hist_role_games",
+        "puuid",
+        "match_id",
+        "team_id",
+        "team_position",
+        "champion_id",
+        "rank_score",
+        "rank_tier_numeric",
+        "rank_lp",
+        "is_unranked",
+        "mastery_level",
+        "mastery_points_log",
+        "elo_rating",
+        "elo_games",
+        "has_history",
+        "history_count",
+        "hist_winrate",
+        "hist_avg_kda",
+        "hist_avg_cs",
+        "hist_champion_games",
+        "hist_champion_winrate",
+        "hist_role_games",
     ]
     return df[feature_cols]
