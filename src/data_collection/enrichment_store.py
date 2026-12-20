@@ -162,8 +162,14 @@ class EnrichmentStore:
             return 0
 
         logger.info(f"Migration de l'ancien cache {cache_path} vers SQLite...")
-        with open(cache_path, "r", encoding="utf-8") as f:
-            legacy = json.load(f)
+        legacy = self._load_legacy_tolerant(cache_path)
+        if legacy is None:
+            logger.error(
+                "Cache legacy illisible — migration ignorée, "
+                "les joueurs seront re-fetchés à neuf"
+            )
+            self.meta_set("legacy_migrated", "unreadable")
+            return 0
 
         migrated = 0
         for puuid, entry in legacy.get("ranks", {}).items():
@@ -178,13 +184,114 @@ class EnrichmentStore:
             self.set_masteries(puuid, compact_list)
 
         self.commit()
-        self.meta_set("legacy_migrated", "done")
+        has_masteries = bool(legacy.get("masteries"))
+        self.meta_set("legacy_migrated", "done" if has_masteries else "partial_ranks_only")
         logger.info(
             f"Migration terminée : {migrated} rangs, "
             f"{self.count_masteries()} masteries importés"
+            + ("" if has_masteries else " (masteries à re-fetcher)")
         )
         logger.info(
             f"L'ancien fichier {cache_path.name} peut être supprimé "
             "(la migration est rejouable tant qu'il existe)"
         )
         return migrated
+
+    # ------------------------------------------------------------------
+    # Lecture tolérante d'un cache legacy potentiellement corrompu
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _load_legacy_tolerant(cache_path: Path) -> Optional[dict]:
+        """Charge le cache legacy, avec récupération si le fichier est tronqué."""
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except json.JSONDecodeError as e:
+            logger.warning(f"Cache legacy corrompu ({e}) — récupération partielle...")
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning(f"Cache legacy illisible ({e})")
+            return None
+
+        recovered = EnrichmentStore._repair_truncated_prefix(cache_path)
+        if recovered is not None:
+            return recovered
+        return EnrichmentStore._recover_ranks_only(cache_path)
+
+    @staticmethod
+    def _repair_truncated_prefix(cache_path: Path) -> Optional[dict]:
+        """Répare un JSON tronqué en coupant après la dernière entrée complète.
+
+        Scan arrière par blocs pour trouver le dernier `\\n    }` (fermeture
+        d'entrée à 4 espaces = entrée joueur dans « masteries » ou « ranks »),
+        puis referme les accolades restantes. Dégrade gracieusement : si la
+        coupure tombe dans « ranks », le JSON réparé ne contient que les rangs.
+        """
+        marker = b"\n    }"
+        try:
+            size = cache_path.stat().st_size
+            with open(cache_path, "rb") as f:
+                cut = None
+                pos = size
+                tail = b""
+                while pos > 0 and cut is None:
+                    start = max(0, pos - 8 * 1024 * 1024)
+                    f.seek(start)
+                    chunk = f.read(pos - start)
+                    hay = chunk + tail
+                    idx = hay.rfind(marker)
+                    if idx != -1:
+                        cut = start + idx + len(marker)
+                        break
+                    tail = hay[: len(marker) - 1]
+                    pos = start
+                if cut is None:
+                    return None
+                f.seek(0)
+                prefix = f.read(cut)
+            repaired = prefix + b"\n  }\n}"
+            data = json.loads(repaired.decode("utf-8"))
+            if not isinstance(data, dict):
+                return None
+            logger.info(
+                f"Réparation tronquée OK : {len(data.get('ranks', {}))} rangs, "
+                f"{len(data.get('masteries', {}))} masteries récupérés"
+            )
+            return data
+        except Exception as e:
+            logger.warning(f"Réparation du préfixe impossible ({e})")
+            return None
+
+    @staticmethod
+    def _recover_ranks_only(cache_path: Path) -> Optional[dict]:
+        """Repli : extrait la seule section « ranks » d'un cache tronqué."""
+        marker = b'\n  "masteries":'
+        try:
+            found = None
+            offset = 0
+            tail = b""
+            with open(cache_path, "rb") as f:
+                while True:
+                    chunk = f.read(64 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    hay = tail + chunk
+                    idx = hay.find(marker)
+                    if idx != -1:
+                        found = offset - len(tail) + idx
+                        break
+                    tail = hay[: len(marker) - 1]
+                    offset += len(chunk)
+            if found is None:
+                return None
+            with open(cache_path, "rb") as f:
+                prefix = f.read(found)
+            repaired = prefix + b'\n  "masteries": {}\n}'
+            data = json.loads(repaired.decode("utf-8"))
+            if not isinstance(data, dict) or "ranks" not in data:
+                return None
+            logger.info(f"Repli ranks-only OK : {len(data['ranks'])} rangs récupérés")
+            return data
+        except Exception as e:
+            logger.warning(f"Récupération ranks-only impossible ({e})")
+            return None

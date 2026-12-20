@@ -173,3 +173,81 @@ def test_migration_without_legacy_file(tmp_path, store):
     """Sans fichier legacy, la migration est un no-op marqué comme fait."""
     assert store.migrate_from_legacy_cache(tmp_path / "inexistant.json") == 0
     assert store.meta_get("legacy_migrated") == "no_file"
+
+
+# ---------------------------------------------------------------------------
+# Migration tolérante aux fichiers corrompus/tronqués
+# ---------------------------------------------------------------------------
+
+
+def _make_legacy_text() -> str:
+    """Construit un cache legacy au format json.dump(indent=2)."""
+    legacy = {
+        "ranks": {
+            f"p{i}": {
+                "queueType": "RANKED_SOLO_5x5",
+                "tier": "GOLD",
+                "rank": "II",
+                "leaguePoints": 10,
+                "wins": 5,
+                "losses": 3,
+            }
+            for i in range(5)
+        },
+        "masteries": {
+            f"p{i}": {
+                "103": {
+                    "championId": 103,
+                    "championLevel": 7,
+                    "championPoints": 1000,
+                    "lastPlayTime": 123,
+                }
+            }
+            for i in range(5)
+        },
+    }
+    return json.dumps(legacy, indent=2)
+
+
+def test_migration_truncated_in_masteries_recovers_prefix(tmp_path, store):
+    """Fichier tronqué dans « masteries » : préfixe valide récupéré, pas de crash."""
+    text = _make_legacy_text()
+    masteries_start = text.find('"masteries"')
+    # Coupe au milieu de l'entrée du 3e joueur de la section masteries
+    cut = text.find('"p3"', masteries_start) + 10
+    cache = tmp_path / "enrichment_cache.json"
+    with open(cache, "w", encoding="utf-8") as f:
+        f.write(text[:cut])
+
+    migrated = store.migrate_from_legacy_cache(cache)
+    assert migrated == 5  # tous les rangs récupérés
+    # p0, p1 et p2 sont complets avant la coupure (qui tombe dans l'entrée p3)
+    assert store.count_masteries() == 3
+    found, masteries = store.get_masteries("p2")
+    assert found and masteries["103"]["championLevel"] == 7
+    assert store.meta_get("legacy_migrated") == "done"
+
+
+def test_migration_truncated_in_ranks_degrades_gracefully(tmp_path, store):
+    """Fichier tronqué dans « ranks » : rangs partiels récupérés, masteries absentes."""
+    text = _make_legacy_text()
+    cut = text.find('"p3"') + 5  # première occurrence = section ranks
+    cache = tmp_path / "enrichment_cache.json"
+    with open(cache, "w", encoding="utf-8") as f:
+        f.write(text[:cut])
+
+    migrated = store.migrate_from_legacy_cache(cache)
+    assert migrated >= 1  # au moins les rangs complets avant la coupure
+    assert store.count_masteries() == 0
+    assert store.meta_get("legacy_migrated") == "partial_ranks_only"
+
+
+def test_migration_garbage_file_skips_gracefully(tmp_path, store):
+    """Fichier illisible dès le premier octet : migration ignorée, pas de crash."""
+    cache = tmp_path / "enrichment_cache.json"
+    with open(cache, "w", encoding="utf-8") as f:
+        f.write("ceci n'est pas du json {{{")
+
+    assert store.migrate_from_legacy_cache(cache) == 0
+    assert store.meta_get("legacy_migrated") == "unreadable"
+    assert store.count_ranks() == 0
