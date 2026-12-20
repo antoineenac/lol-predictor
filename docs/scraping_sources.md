@@ -1,0 +1,87 @@
+# Sources de scraping — référence pour le dashboard
+
+> Document de référence unique pour la page « Scraping » du dashboard.
+> Chiffres mesurés le **2026-12-20 à 22:37** (corpus en croissance live :
+> 114,7 MB / **34,0M tokens réels**, 34 % de la cible 100M).
+> Pour rafraîchir les volumes : `python -m src.data_collection.count_tokens`
+> (tokenizer Qwen2.5-3B-Instruct, comptage réel).
+
+---
+
+## Source 1 : Wiki LoL officiel (Riot)
+
+| # | Détail |
+|---|--------|
+| **URL** | `https://wiki.leagueoflegends.com` — API MediaWiki `/api.php` (`action=query&prop=extracts&explaintext=1&redirects=1`), une requête par page (limite `exlimit=1` de l'API) |
+| **Contenu** | Texte brut des pages : champions (intro + trivia ; sections « Abilities » vides dans les extracts car templatisées → couvertes par Data Dragon), mécaniques de jeu complètes (Terminology 93K cars, Damage, Crowd control, Slow, Gold, Turret, Jungle, Ward…), runes, items, sorts d'invocateur, modes de jeu, monstres. Zéro boilerplate (vérifié en live) |
+| **Volume** | 7 fichiers `wiki_*` ≈ **0,77 MB / ~245 documents / ~201K tokens** : `wiki_champions.txt` 173 docs/68,6K tok · `wiki_mechanics.txt` 29 docs/87,7K · `wiki_spells.txt` 11 docs/6,4K · `wiki_runes.txt` 8 docs/3,6K · `wiki_items.txt` 7 docs/3,7K · `wiki_monsters.txt` 10 docs/12,2K · `wiki_game_modes.txt` 7 docs/19,1K |
+| **Format** | `.txt` dans `data/text/`, documents séparés par une ligne délimiteur `<<<DOC>>>`, un fichier par catégorie + sidecars `.seen` (hashes SHA1 anti-doublons) et `.checkpoint.json` |
+| **Script** | `src/data_collection/scrape_lol.py` (`LoLWikiScraper.scrape_champions` / `scrape_deep`), orchestré par `scrape_massive.py --wiki` |
+| **Usage** | Corpus **DAPT** uniquement (pas les prompts JEV) |
+
+> L'ancien wiki **Fandom** (`leagueoflegends.fandom.com`) est abandonné : pas
+> d'extension TextExtracts, HTML `action=parse` plein de boilerplate de
+> navigation. Ancien contenu archivé dans `data/text/_archive_fandom/`
+> (hors corpus actif).
+
+## Source 2 : Reddit via Arctic Shift
+
+| # | Détail |
+|---|--------|
+| **URL** | `https://arctic-shift.photon-reddit.com/api` — endpoints `/api/comments/search` et `/api/posts/search`, pagination temporelle (`after`/`before` epoch, `sort=asc`, `limit=100`, `after` exclusif vérifié en live) |
+| **Contenu** | Posts (titre + selftext) et commentaires, préfixés `[r/<sub>]` / `[r/<sub> comment]`. Filtres : score ≥ 2, longueur ≥ 100 cars, exclusion `[deleted]`/`[removed]`, bots AutoMod filtrés, entités HTML décodées (`&#x200B;`…) |
+| **Subreddits** | Liste **validée par sondes live** (l'archive est partielle) : `summonerschool`, `leagueoflegends`, `lol`, `LeagueofLegendsMeta`, `lolesports`, `aram`, `urf`, `TopLane` (données jusqu'à déc. 2026). **Morts dans l'archive** : TrueLoL (fin 2013), competitivelol (2015), midlane (2016), junglemain / ADCarry / supportmain / LowEloTales / circlejerk (aucune donnée) |
+| **Volume** (en cours de collecte) | `reddit_summonerschool.txt` **54,6 MB / ~96 000 docs / 12,5M tokens** (croissance ~5M tokens/h) · `reddit_leagueoflegends.txt` 0,25 MB / 1 343 docs / 59,5K tok (pas encore atteint par le run actuel) · `reddit_LeagueofLegendsMeta.txt` 0,10 MB / 503 docs / 23K tok · `reddit_lol.txt` 0,06 MB / 310 docs / 13,4K tok · `reddit_TopLane.txt` 11 docs. **Total Reddit ≈ 55 MB / ~98K docs / ~12,65M tokens** |
+| **Format** | Un `.txt` par subreddit (`reddit_<sub>.txt`) ; documents `<<<DOC>>>` pour le nouveau contenu + préfixe legacy (lignes vides) pour le contenu des runs précédents ; sidecars `.seen` + `.checkpoint.json` (curseurs de pagination pour reprise sur incident) |
+| **Script** | `scrape_lol.py` (`RedditScraper.iter_comments` / `iter_posts` / `scrape_subreddit_history`) via `scrape_massive.py --reddit --start 2024-01-01 --loop --interval 3600` |
+| **Usage** | Corpus **DAPT** — levier principal vers la cible 100M tokens |
+
+## Source 3 : Data Dragon (Riot)
+
+| # | Détail |
+|---|--------|
+| **URL** | `https://ddragon.leagueoflegends.com` — `/api/versions.json` puis `/cdn/<version>/data/fr_FR/champion.json` et `/cdn/<version>/data/fr_FR/champion/<id>.json` |
+| **Contenu** | `wiki_spells_detailed.txt` = pour chacun des 173 champions : titre, classes, blurb, passif + sorts Q/W/E/R (description nettoyée, coût, cooldown, portée, tooltip) en fr_FR. `champions_data_dragon.txt` = 346 lignes (1 champion/ligne : nom, titre, classes, lore fr). `items_data_dragon.txt` = 820 lignes (1 item/ligne : nom, description, catégories, prix) |
+| **Volume** | `wiki_spells_detailed.txt` 0,60 MB / 173 docs / 181,8K tokens · `champions_data_dragon.txt` 0,25 MB / 346 docs / 69,9K tok · `items_data_dragon.txt` 0,28 MB / 820 docs / 87,7K tok. **Total ≈ 1,13 MB / ~1 339 docs / ~339K tokens** |
+| **Format** | `<<<DOC>>>` pour `wiki_spells_detailed.txt` ; legacy une-ligne-par-entité pour les deux autres |
+| **Script** | `scrape_lol.py` (`LoLWikiScraper.scrape_spells_detailed`) via `scrape_massive.py --wiki`. ⚠️ `champions_data_dragon.txt` et `items_data_dragon.txt` sont **orphelins** : générés par un script ad-hoc d'une session précédente, non versionné dans le repo |
+| **Usage** | Corpus **DAPT** |
+
+## Source 4 : `esports_games.txt` — origine non reproductible ⚠️
+
+| # | Détail |
+|---|--------|
+| **Origine** | **Aucun script du repo ne le génère** (fichier orphelin, probable dataset HuggingFace d'une session précédente — mention « dataset HF » dans le docstring de `dapt.py`) |
+| **Contenu** | 139 119 lignes, une par match esports, template fixe (« Match de League of Legends esports, patch , tournoi X. TeamA (côté bleu) contre TeamB… Picks/Bans… Le vainqueur est… Durée »). Champ `patch` **vide**, diversité linguistique quasi nulle |
+| **Volume** | 57,68 MB / 139 119 docs / **20,8M tokens = 61 % du corpus actuel** mais faible diversité effective |
+| **Format** | Legacy, une ligne par match |
+| **Script** | Aucun (orphelin) |
+| **Usage** | Corpus DAPT actuellement, mais **candidat à dépréciation/régénération** (Phase 2 de `docs/scraping_plan.md`) — la collecte Reddit compense largement |
+
+---
+
+## Format de stockage global
+
+- `data/text/*.txt` (dossier **gitignoré**)
+- Délimiteur de document **`<<<DOC>>>`** (format actuel, non ambigu — corrige un
+  bug de dédup où les textes multi-paragraphes étaient dupliqués lors d'une
+  ré-initialisation de l'index `.seen`) ; fallback lignes vides pour le format
+  legacy. Voir `src/data_collection/corpus.py` (`split_corpus_docs`)
+- Sidecars : `.seen` (index SHA1 anti-doublons), `.checkpoint.json` (curseurs
+  de pagination)
+- Monitoring : `runs/*.json` (registre de jobs → page « Scripts » du dashboard) ;
+  les scrapers sont instrumentés avec `track_job` et lancés avec
+  `JOB_LAUNCHED_BY`
+- Comptage tokens réel : `src/data_collection/count_tokens.py`
+  (tokenizer `Qwen/Qwen2.5-3B-Instruct`) ; l'approximation bytes/4
+  **sous-estime** d'environ 30 %
+
+## Usage projet global
+
+Tout `data/text/` alimente le **corpus DAPT** (continued pretraining causal LM
+de Qwen2.5-3B-Instruct via `src/models/jev/dapt.py`, packing en chunks de
+512 tokens) **avant** le fine-tuning JEV. Les prompts JEV viennent des features
+de matchs (`data/processed/jev_dataset.jsonl`), **pas** du scraping.
+
+**Cible corpus : 100M tokens** — état au 2026-12-20 22:37 : 114,7 MB /
+**34,0M tokens réels (34,0 %)**, croissance ~5M tokens/h via Reddit.
