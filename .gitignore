@@ -46,6 +46,9 @@ logs/
 mlruns/
 wandb/
 
+# Registre de jobs du dashboard (état volatile des scripts)
+/runs/
+
 # Build
 build/
 dist/

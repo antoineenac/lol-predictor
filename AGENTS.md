@@ -46,6 +46,30 @@ Phase 4 (GPU uniquement) : voir `docs/jev_guide.md` pour zero-shot, finetune,
   XGBoost et JEV à armes égales.
 - Split temporel (pas aléatoire) pour train/test.
 
+## Registre de jobs (vue d'ensemble des scripts)
+
+Tout script long DOIT se déclarer dans `runs/` (gitignoré) pour apparaître
+dans la page « Scripts » du dashboard (`streamlit run dashboard/app.py`) :
+
+```python
+from src.utils.job_registry import track_job
+
+with track_job(
+    script="mon.module",
+    objective="Ce que fait le script en une phrase",
+    launched_by="agent:<session>",  # ou "manuel", "cron"…
+) as job:
+    job.set_progress(0.5, "étape 2/4")
+```
+
+- Schéma JSON documenté dans `src/utils/job_registry.py` (écriture manuelle
+  possible si l'import n'est pas possible).
+- Heartbeat toutes les 10 s ; sans nouvelle depuis 2 min, le job est affiché
+  « obsolète » (agent crashé, machine éteinte).
+- `collect_matches` et `feature_engineering.pipeline` acceptent
+  `--launched-by "agent:<session>"` et se déclarent automatiquement.
+- Les jobs terminés de plus de 7 jours sont purgés automatiquement.
+
 ## Pièges connus — ne pas réintroduire
 
 - **API Riot** : résolution pseudo via Account-V1 `get_puuid_by_riot_id`

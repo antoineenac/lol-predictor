@@ -35,6 +35,7 @@ PAGES = [
     st.Page("pages/04_xgboost.py", title="Baseline XGBoost", icon="🌳"),
     st.Page("pages/05_jev.py", title="Modèle JEV", icon="🧠"),
     st.Page("pages/06_comparaison.py", title="Comparaison", icon="⚖️"),
+    st.Page("pages/07_scripts.py", title="Scripts", icon="⚙️"),
 ]
 
 st.navigation(PAGES).run()

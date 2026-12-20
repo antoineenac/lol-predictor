@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -40,9 +41,16 @@ ROLES = ("top", "jungle", "middle", "bottom", "utility")
 
 # Features joueurs à agréger par équipe
 PLAYER_AGG_FEATURES = [
-    "rank_score", "mastery_level", "mastery_points_log",
-    "hist_winrate", "hist_avg_kda", "hist_avg_cs",
-    "hist_champion_games", "hist_role_games",
+    "rank_score",
+    "elo_rating",
+    "elo_games",
+    "mastery_level",
+    "mastery_points_log",
+    "hist_winrate",
+    "hist_avg_kda",
+    "hist_avg_cs",
+    "hist_champion_games",
+    "hist_role_games",
 ]
 
 
@@ -60,6 +68,8 @@ def aggregate_team_features(player_features: pd.DataFrame) -> pd.DataFrame:
             side = "blue" if team_id == 100 else "red"
 
             for feat in PLAYER_AGG_FEATURES:
+                if feat not in team.columns:
+                    continue  # feature absente (ex: données anciennes sans Elo)
                 values = team[feat].dropna()
                 record[f"{side}_{feat}_mean"] = values.mean() if len(values) else np.nan
                 record[f"{side}_{feat}_min"] = values.min() if len(values) else np.nan
@@ -70,8 +80,12 @@ def aggregate_team_features(player_features: pd.DataFrame) -> pd.DataFrame:
                 role_row = team[team["team_position"].str.lower() == role]
                 if len(role_row):
                     record[f"{side}_{role}_rank_score"] = role_row["rank_score"].iloc[0]
+                    if "elo_rating" in role_row.columns:
+                        record[f"{side}_{role}_elo_rating"] = role_row["elo_rating"].iloc[0]
                     record[f"{side}_{role}_mastery_level"] = role_row["mastery_level"].iloc[0]
-                    record[f"{side}_{role}_hist_champion_games"] = role_row["hist_champion_games"].iloc[0]
+                    record[f"{side}_{role}_hist_champion_games"] = role_row[
+                        "hist_champion_games"
+                    ].iloc[0]
 
             # Flags équipe
             record[f"{side}_unranked_count"] = int(team["is_unranked"].sum())
@@ -89,7 +103,9 @@ def add_differential_features(df: pd.DataFrame) -> pd.DataFrame:
     ex: diff_rank_score_mean = écart de rang moyen entre les équipes.
     """
     df = df.copy()
-    blue_cols = [c for c in df.columns if c.startswith("blue_") and c.replace("blue_", "red_") in df.columns]
+    blue_cols = [
+        c for c in df.columns if c.startswith("blue_") and c.replace("blue_", "red_") in df.columns
+    ]
 
     for blue_col in blue_cols:
         red_col = blue_col.replace("blue_", "red_", 1)
@@ -183,6 +199,7 @@ def run_pipeline(
     history_window: int = 10,
     min_champion_games: int = 5,
     min_rank_tier: str | None = None,
+    progress_callback: Callable[[float, str], None] | None = None,
 ) -> pd.DataFrame:
     """Exécute le pipeline complet et sauvegarde le dataset.
 
@@ -192,30 +209,40 @@ def run_pipeline(
         history_window: Fenêtre d'historique joueur.
         min_champion_games: Min matchs pour winrate champion.
         min_rank_tier: Tier minimum pour filtrer (ex: "MASTER"). None = pas de filtre.
+        progress_callback: Callback optionnel (progress 0..1, message) appelé à
+            chaque étape — utilisé pour le registre de jobs du dashboard.
     """
+    def report(progress: float, message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(progress, message)
     logger.info("=" * 60)
     logger.info("Pipeline de feature engineering — démarrage")
     logger.info("=" * 60)
 
     # 1. Charge les données brutes
+    report(0.05, "Chargement des données brutes…")
     matches = load_matches(raw_dir / "matches")
     contexts = load_player_contexts(raw_dir / "players")
 
     # 2. Features champions (winrates sans leakage)
     logger.info("\n[1/4] Features champions...")
     matches = build_champion_features(matches, min_games_for_winrate=min_champion_games)
+    report(0.35, "Features champions calculées")
 
     # 3. Features contextuelles
     logger.info("\n[2/4] Features contextuelles...")
     matches = build_contextual_features(matches)
+    report(0.45, "Features contextuelles ajoutées")
 
     # 4. Features joueurs + agrégation par équipe
     logger.info("\n[3/4] Features joueurs...")
     player_feats = build_player_features(contexts, history_window=history_window)
     team_feats = aggregate_team_features(player_feats)
+    report(0.80, "Features joueurs agrégées par équipe")
 
     # 5. Assemblage final
     logger.info("\n[4/4] Assemblage du dataset final...")
+    report(0.90, "Assemblage du dataset final…")
     dataset = matches.merge(team_feats, on="match_id", how="left")
     dataset = add_differential_features(dataset)
     dataset = impute_missing(dataset)
@@ -250,14 +277,43 @@ def run_pipeline(
     logger.info(f"\nSauvegardé : {ml_path}")
     logger.info(f"Label balance : blue wins = {dataset['blue_win'].mean():.1%}")
     logger.info("=" * 60)
+    report(1.0, f"{len(dataset)} matchs × {len(feature_cols)} features")
     return ml_dataset
 
 
 if __name__ == "__main__":
     import argparse
+
     parser = argparse.ArgumentParser(description="Pipeline de feature engineering")
-    parser.add_argument("--min-rank", type=str, default=None,
-                        choices=list(RANK_THRESHOLDS.keys()),
-                        help="Tier minimum pour filtrer les matchs (ex: MASTER)")
+    parser.add_argument(
+        "--min-rank",
+        type=str,
+        default=None,
+        choices=list(RANK_THRESHOLDS.keys()),
+        help="Tier minimum pour filtrer les matchs (ex: MASTER)",
+    )
+    parser.add_argument(
+        "--launched-by",
+        type=str,
+        default=None,
+        help="Qui lance le job (ex: agent:<session>, cron) — affiché dans le dashboard",
+    )
     args = parser.parse_args()
-    run_pipeline(min_rank_tier=args.min_rank)
+
+    try:
+        from src.utils.job_registry import track_job
+    except ImportError:
+        track_job = None  # Exécution directe hors package : pas de tracking
+
+    if track_job is None:
+        run_pipeline(min_rank_tier=args.min_rank)
+    else:
+        with track_job(
+            script="feature_engineering.pipeline",
+            objective=f"Feature engineering sur data/raw (min_rank={args.min_rank or 'aucun'})",
+            launched_by=args.launched_by,
+        ) as job:
+            run_pipeline(
+                min_rank_tier=args.min_rank,
+                progress_callback=job.set_progress,
+            )

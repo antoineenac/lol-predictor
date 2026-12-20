@@ -23,9 +23,12 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from src.utils.job_registry import JobHandle
 
 # Support du run en script direct ou en module
 try:
@@ -386,14 +389,24 @@ class MatchCollector:
 
         return new_matches
 
-    def run(self, seed_puuids: list[str], max_matches: int) -> None:
+    def run(
+        self,
+        seed_puuids: list[str],
+        max_matches: int,
+        job: Optional[JobHandle] = None,
+    ) -> None:
         """Lance la collecte complète.
 
         Args:
             seed_puuids: PUUIDs de départ.
             max_matches: Nombre max de matchs à collecter.
+            job: Handle de job optionnel pour déclarer la progression
+                dans le registre du dashboard (src.utils.job_registry).
         """
         ensure_dirs()
+
+        if job is not None:
+            job.set_message("Initialisation de la collecte…")
 
         # Initialise la file avec les seeds + ce qui reste du checkpoint
         queue = list(seed_puuids)
@@ -428,6 +441,14 @@ class MatchCollector:
 
             # Sauvegarde après chaque summoner
             save_checkpoint(self.checkpoint)
+
+            if job is not None:
+                done = max_matches - remaining
+                job.set_progress(
+                    done / max(1, max_matches),
+                    f"{self.checkpoint.total_matches_collected} matchs collectés · "
+                    f"{len(queue)} summoners en file",
+                )
 
         # Sauvegarde finale
         save_checkpoint(self.checkpoint)
@@ -503,6 +524,12 @@ def main() -> None:
         action="store_true",
         help="Simule la collecte sans appeler l'API (pour tester)",
     )
+    parser.add_argument(
+        "--launched-by",
+        type=str,
+        default=None,
+        help="Qui lance la collecte (ex: agent:<session>, cron) — affiché dans le dashboard",
+    )
 
     args = parser.parse_args()
 
@@ -574,7 +601,25 @@ def main() -> None:
     )
 
     try:
-        collector.run(seed_puuids, args.max_matches)
+        from src.utils.job_registry import track_job
+    except ImportError:
+        track_job = None  # Exécution directe hors package : pas de tracking
+
+    objective = (
+        f"Collecter jusqu'à {args.max_matches} matchs "
+        f"(plateforme {platform.value}, files: {args.queues or 'toutes'})"
+    )
+
+    try:
+        if track_job is not None:
+            with track_job(
+                script="data_collection.collect_matches",
+                objective=objective,
+                launched_by=args.launched_by,
+            ) as job:
+                collector.run(seed_puuids, args.max_matches, job=job)
+        else:
+            collector.run(seed_puuids, args.max_matches)
     except KeyboardInterrupt:
         logger.info("\nInterruption utilisateur — sauvegarde du checkpoint...")
         save_checkpoint(collector.checkpoint)
