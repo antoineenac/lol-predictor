@@ -46,6 +46,18 @@ def main() -> None:
     parser.add_argument("--skip-collect", action="store_true", help="Saute la collecte")
     parser.add_argument("--skip-enrich", action="store_true", help="Saute l'enrichissement")
     parser.add_argument("--launched-by", type=str, default="agent:performance")
+    parser.add_argument(
+        "--enrich-queues",
+        type=str,
+        default="",
+        help="Files ciblées pour l'enrichissement (ex: 420)",
+    )
+    parser.add_argument(
+        "--min-rank", type=str, default="", help="Tier min des 2 équipes pour générer (ex: MASTER)"
+    )
+    parser.add_argument(
+        "--ranks-only", action="store_true", help="Enrichissement : rangs seuls (diagnostic)"
+    )
     args = parser.parse_args()
 
     with track_job(
@@ -59,26 +71,52 @@ def main() -> None:
         if not args.skip_collect:
             run_stage(
                 [
-                    str(VENV_PYTHON), "-u", "-m", "src.data_collection.collect_fast",
-                    "--seed-riot-ids", args.seed_riot_ids,
-                    "--queues", args.queues,
-                    "--max-matches", str(args.max_matches),
-                    "--matches-per-summoner", "100",
-                    "--batch-size", "10",
-                    "--max-concurrent", "15",
+                    str(VENV_PYTHON),
+                    "-u",
+                    "-m",
+                    "src.data_collection.collect_fast",
+                    "--seed-riot-ids",
+                    args.seed_riot_ids,
+                    "--queues",
+                    args.queues,
+                    "--max-matches",
+                    str(args.max_matches),
+                    "--matches-per-summoner",
+                    "100",
+                    "--batch-size",
+                    "10",
+                    "--max-concurrent",
+                    "15",
                 ],
-                job, 0.05, "Étape 1/2 : collecte de matchs en cours",
+                job,
+                0.05,
+                "Étape 1/2 : collecte de matchs en cours",
             )
 
         if not args.skip_enrich:
+            enrich_cmd = [
+                str(VENV_PYTHON),
+                "-u",
+                "-m",
+                "src.data_collection.enrich_players",
+                "--batch-size",
+                "30",
+                "--max-concurrent",
+                "10",
+                "--output-format",
+                "parquet",
+            ]
+            if args.enrich_queues:
+                enrich_cmd += ["--queues", args.enrich_queues]
+            if args.min_rank:
+                enrich_cmd += ["--min-rank", args.min_rank]
+            if args.ranks_only:
+                enrich_cmd += ["--ranks-only"]
             run_stage(
-                [
-                    str(VENV_PYTHON), "-u", "-m", "src.data_collection.enrich_players",
-                    "--batch-size", "30",
-                    "--max-concurrent", "10",
-                    "--output-format", "parquet",
-                ],
-                job, 0.6, "Étape 2/2 : enrichissement joueurs en cours",
+                enrich_cmd,
+                job,
+                0.6,
+                "Étape 2/2 : enrichissement joueurs en cours",
             )
 
         job.set_progress(1.0, "Chaîne collecte + enrichissement terminée")

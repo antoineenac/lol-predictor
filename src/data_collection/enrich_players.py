@@ -1,30 +1,28 @@
-"""Enrichissement batch des joueurs — rang + mastery, orienté COMPLÉTUDE.
+"""Enrichissement batch des joueurs — entonnoir orienté COMPLÉTUDE CIBLE.
 
-Stratégie « données complètes d'abord » (décision projet) : plutôt que
-d'enrichir les joueurs dans un ordre quelconque puis de générer les contextes
-à la fin, on traite les joueurs **groupés par match** (matchs récents d'abord)
-et on **génère les contextes au fil de l'eau** dès qu'un match a ses 10
-joueurs enrichis. Les premiers matchs complets sont ainsi disponibles en
-quelques minutes, pas après des jours de fetch.
+Stratégie « données complètes pour la catégorie cible » (décision projet) :
+au lieu d'enrichir tous les joueurs de tous les matchs avec les deux
+endpoints, on traite les matchs **par chunks, du plus récent au plus ancien**,
+et on applique un entonnoir :
 
-Flux :
-1. Indexation des matchs bruts (streaming) : participants par match,
-   ordre de fetch groupé par match, matchs les plus récents d'abord
-   (contexts les moins leakés : le snapshot rang/mastery est d'autant plus
-   proche du pré-match que le match est récent).
-2. Migration one-shot de l'ancien cache monolithique vers SQLite.
-3. Fetch par batch (rang League-V4 + masteries Champion-Mastery-V4),
-   commit SQLite incrémental après chaque batch.
-4. Dès qu'un match a tous ses joueurs enrichis → génération immédiate de
-   ses 10 contextes (JSON ou parquet par parts, skip des déjà générés).
+1. **Rangs d'abord** : fetch League-V4 pour les joueurs qui n'ont pas encore
+   de rang en base (1 requête/joueur).
+2. **Qualification** : un match est retenu si ses DEUX équipes ont un
+   rank_score moyen >= `--min-rank` (miroir de `filter_by_min_rank` du
+   pipeline). Sans `--min-rank`, tous les matchs sont retenus.
+3. **Masteries différées** : fetch Champion-Mastery-V4 uniquement pour les
+   joueurs des matchs retenus qui n'ont pas encore leurs masteries.
+4. **Génération** : contextes du match retenus dès qu'il est complet
+   (rangs + masteries), au fil de l'eau, en JSON ou parquet par parts.
 
 Le store SQLite `data/raw/enrichment.db` est incrémental et resumable :
-un run interrompu reprend où il en était (joueurs déjà en base skippés,
-contextes déjà générés skippés).
+run interrompu → reprise exacte (joueurs en base skippés, contextes déjà
+générés skippés, qualification recalculée localement). Les échecs de fetch
+laissent le match « incomplet » et seront retentés au run suivant.
 
 Usage:
-    python -m src.data_collection.enrich_players --output-format parquet
-    python -m src.data_collection.enrich_players --batch-size 30 --max-concurrent 10
+    python -m src.data_collection.enrich_players --queues 420 --min-rank MASTER --output-format parquet
+    python -m src.data_collection.enrich_players --queues 420 --ranks-only   # diagnostic : combien de matchs qualifiés ?
 """
 
 from __future__ import annotations
@@ -72,6 +70,54 @@ MASTERY_LRU_MAXSIZE = 2048
 PARQUET_FLUSH_CONTEXTS = 1000
 # Intervalle max entre deux flushs parquet (secondes) — durable même à débit lent
 PARQUET_FLUSH_INTERVAL = 120.0
+
+# ---------------------------------------------------------------------------
+# Encodage du rang — MIROIR de feature_engineering/pipeline.py
+# (RANK_THRESHOLDS) et player_features.py (TIER_NUMERIC / DIVISION_NUMERIC /
+# encode_rank). Toute modification de l'encodage doit être répercutée des
+# deux côtés pour que la qualification ici == le filtre du pipeline.
+# ---------------------------------------------------------------------------
+
+TIER_NUMERIC = {
+    "IRON": 0,
+    "BRONZE": 1,
+    "SILVER": 2,
+    "GOLD": 3,
+    "PLATINUM": 4,
+    "EMERALD": 5,
+    "DIAMOND": 6,
+    "MASTER": 7,
+    "GRANDMASTER": 8,
+    "CHALLENGER": 9,
+}
+DIVISION_NUMERIC = {"IV": 0, "III": 1, "II": 2, "I": 3}
+RANK_THRESHOLDS = {tier: n * 400 for tier, n in TIER_NUMERIC.items()}
+
+
+def rank_score(entry: Optional[dict]) -> Optional[float]:
+    """Score continu du rang (miroir de encode_rank) ; None si unranked/invalide."""
+    if not entry:
+        return None
+    tier = TIER_NUMERIC.get(str(entry.get("tier", "")).upper(), -1)
+    if tier < 0:
+        return None
+    division = entry.get("rank") or "I"
+    div = DIVISION_NUMERIC.get(division.upper(), 3) if isinstance(division, str) else 3
+    lp = entry.get("leaguePoints") or 0
+    return tier * 400 + div * 100 + lp
+
+
+def team_rank_mean(puuids: list[str], ranks_map: dict[str, Optional[dict]]) -> float:
+    """Moyenne des rank_score de l'équipe ; les unranked sont exclus (dropna).
+
+    Équipe entièrement unranked → 0.0 (comportement d'imputation du pipeline).
+    """
+    scores = []
+    for puuid in puuids:
+        score = rank_score(ranks_map.get(puuid))
+        if score is not None:
+            scores.append(score)
+    return sum(scores) / len(scores) if scores else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -169,45 +215,6 @@ def build_context(
 
 
 # ---------------------------------------------------------------------------
-# Suivi de complétude des matchs
-# ---------------------------------------------------------------------------
-
-
-class MatchCompletionTracker:
-    """Suit quels matchs ont tous leurs joueurs enrichis (rang + masteries).
-
-    Un joueur est « enrichi » quand ses DEUX endpoints (rang et masteries)
-    sont en base. `mark_enriched` est appelé uniquement pour les joueurs
-    dont le fetch a réellement réussi dans ce run.
-    """
-
-    def __init__(self, match_participants: dict[str, list[str]], enriched: set[str]):
-        self.remaining: dict[str, int] = {}
-        self.player_matches: dict[str, list[str]] = {}
-        for match_id, puuids in match_participants.items():
-            self.remaining[match_id] = 0
-            for puuid in puuids:
-                if not puuid:
-                    continue
-                self.player_matches.setdefault(puuid, []).append(match_id)
-                if puuid not in enriched:
-                    self.remaining[match_id] += 1
-        self.completed: set[str] = {m for m, r in self.remaining.items() if r == 0}
-
-    def mark_enriched(self, puuid: str) -> list[str]:
-        """Décrémente les matchs de ce joueur ; retourne les nouvellement complets."""
-        newly_completed: list[str] = []
-        for match_id in self.player_matches.get(puuid, []):
-            if match_id in self.completed:
-                continue
-            self.remaining[match_id] -= 1
-            if self.remaining[match_id] <= 0:
-                self.completed.add(match_id)
-                newly_completed.append(match_id)
-        return newly_completed
-
-
-# ---------------------------------------------------------------------------
 # Écriture des contextes au fil de l'eau (JSON ou parquet par parts)
 # ---------------------------------------------------------------------------
 
@@ -231,8 +238,8 @@ def load_existing_pairs(parquet_dir: Path) -> set[tuple[str, str]]:
 class ContextWriter:
     """Écrit les contextes au fil de l'eau, avec skip des déjà générés.
 
-    - mode « parquet » : buffer + parts de PARQUET_FLUSH_CONTEXTS lignes ;
-      skip des paires (match_id, puuid) déjà présentes dans les parts.
+    - mode « parquet » : buffer + parts (flush à PARQUET_FLUSH_CONTEXTS ou
+      PARQUET_FLUSH_INTERVAL) ; skip des paires déjà présentes.
     - mode « json » : un fichier par contexte ; skip si le fichier existe.
     """
 
@@ -254,6 +261,11 @@ class ContextWriter:
                     logger.info(f"  {len(self._existing_pairs)} paires déjà en parquet, skippées")
         else:
             PLAYERS_DIR.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def existing_pairs(self) -> set[tuple[str, str]]:
+        """Paires (match_id, puuid) déjà générées (mode parquet)."""
+        return self._existing_pairs
 
     def write_context(self, context: PlayerMatchContext) -> None:
         """Écrit (ou skip) un contexte."""
@@ -295,7 +307,7 @@ class ContextWriter:
 
 
 # ---------------------------------------------------------------------------
-# Enrichissement
+# Enrichissement — entonnoir par chunks de matchs
 # ---------------------------------------------------------------------------
 
 
@@ -303,56 +315,104 @@ async def enrich_all(
     client: AsyncRiotAPIClient,
     platform: Platform,
     store: EnrichmentStore,
-    batch_size: int = 20,
+    batch_size: int = 30,
     output_format: str = "json",
     force: bool = False,
+    queues: Optional[set[int]] = None,
+    min_rank_tier: Optional[str] = None,
+    ranks_only: bool = False,
 ) -> dict:
-    """Enrichit les joueurs groupés par match et génère les contextes au fil de l'eau.
+    """Enrichit les matchs ciblés par entonnoir : rangs → qualification → masteries → contextes.
+
+    Args:
+        queues: Files à cibler (ex: {420}) ; None = toutes les files.
+        min_rank_tier: Tier minimum requis pour les DEUX équipes (ex: "MASTER") ;
+            None = pas de filtre de qualification.
+        ranks_only: Si True, fetch les rangs et évalue la qualification sans
+            fetcher les masteries ni générer de contextes (mode diagnostic).
 
     Returns:
-        Résumé : matchs_total, matchs_complets, contextes_générés,
-        contextes_skippés, joueurs_to_fetch.
+        Résumé chiffré du run (matchs ciblés, qualifiés, générés, requêtes).
     """
-    # Migration one-shot de l'ancien cache monolithique
     store.migrate_from_legacy_cache(LEGACY_CACHE_FILE)
 
-    # Passe 1 : indexation des matchs (streaming)
+    threshold = None
+    if min_rank_tier:
+        threshold = RANK_THRESHOLDS.get(min_rank_tier.upper())
+        if threshold is None:
+            raise ValueError(
+                f"Tier inconnu : {min_rank_tier} (choisir parmi {list(RANK_THRESHOLDS)})"
+            )
+
+    # 1. Indexation des matchs ciblés (streaming)
     logger.info("Indexation des matchs bruts...")
-    match_participants: dict[str, list[str]] = {}
+    match_participants: dict[str, list[tuple[str, int]]] = {}  # match_id -> [(puuid, teamId)]
     match_ts: dict[str, int] = {}
     for match_id, info, participants in iter_match_files():
-        match_participants[match_id] = [p.get("puuid", "") for p in participants]
+        if queues is not None and info.get("queueId", 0) not in queues:
+            continue
+        match_participants[match_id] = [
+            (p.get("puuid", ""), p.get("teamId", 0)) for p in participants
+        ]
         match_ts[match_id] = info.get("gameCreation", 0)
-    total_matches = len(match_participants)
-    logger.info(f"  {total_matches} matchs indexés")
-
-    cached_ranks, cached_masteries = store.enriched_puuids()
-    enriched = cached_ranks & cached_masteries
-
-    # Ordre de fetch : groupé par match, matchs les plus récents d'abord
-    ordered_match_ids = sorted(match_participants, key=lambda m: match_ts.get(m, 0), reverse=True)
-    ordered_puuids: list[str] = []
-    seen: set[str] = set()
-    for match_id in ordered_match_ids:
-        for puuid in match_participants[match_id]:
-            if puuid and puuid not in seen:
-                seen.add(puuid)
-                ordered_puuids.append(puuid)
-    to_fetch = [p for p in ordered_puuids if p not in enriched]
+    total = len(match_participants)
     logger.info(
-        f"  {len(seen)} joueurs uniques : {len(to_fetch)} à enrichir, "
-        f"{len(enriched)} déjà en base"
+        f"  {total} matchs indexés"
+        + (f" (files {sorted(queues)})" if queues else "")
+        + (f" — filtre {min_rank_tier} (>= {threshold})" if threshold else "")
     )
 
-    tracker = MatchCompletionTracker(match_participants, enriched)
-    logger.info(f"  {len(tracker.completed)}/{total_matches} matchs déjà complets")
+    # 2. État du store
+    ranks_map = store.get_all_ranks()  # puuid -> entry (None = unranked, clé présente)
+    _, mastery_rows = store.enriched_puuids()
+    mastery_set = set(mastery_rows)
 
-    ranks_map = store.get_all_ranks()
-    masteries_lru = MasteryLRU(store)
+    ordered_match_ids = sorted(match_participants, key=lambda m: match_ts.get(m, 0), reverse=True)
+    matches_per_chunk = max(1, batch_size // 10)
+
     writer = ContextWriter(output_format, force)
+    masteries_lru = MasteryLRU(store)
+
+    stats = {
+        "ranks_fetched": 0,
+        "masteries_fetched": 0,
+        "fetch_failures": 0,
+        "matches_rank_complete": 0,
+        "matches_qualifying": 0,
+        "matches_generated": 0,
+        "matches_already_done": 0,
+        "matches_non_qualifying": 0,
+        "matches_incomplete": 0,
+    }
+
+    def players_of(match_id: str) -> list[str]:
+        return [p for p, _team in match_participants[match_id] if p]
+
+    def rank_complete(match_id: str) -> bool:
+        return all(p in ranks_map for p in players_of(match_id))
+
+    def mastery_complete(match_id: str) -> bool:
+        return all(p in mastery_set for p in players_of(match_id))
+
+    def already_generated(match_id: str) -> bool:
+        puuids = players_of(match_id)
+        if output_format == "parquet":
+            return all((match_id, p) in writer.existing_pairs for p in puuids)
+        return all((PLAYERS_DIR / f"{match_id}_{p}.json").exists() for p in puuids)
+
+    def qualifies(match_id: str) -> bool:
+        if threshold is None:
+            return True
+        parts = match_participants[match_id]
+        blue = [p for p, team in parts if team == 100]
+        red = [p for p, team in parts if team != 100]
+        return (
+            team_rank_mean(blue, ranks_map) >= threshold
+            and team_rank_mean(red, ranks_map) >= threshold
+        )
 
     def generate_match(match_id: str) -> None:
-        """Génère les contextes d'un match complet (fichier relu à la demande)."""
+        """Génère les contextes d'un match (fichier relu à la demande)."""
         path = MATCHES_DIR / f"{match_id}.json"
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -370,22 +430,11 @@ async def enrich_all(
             mastery_data = masteries.get(str(champion_id))
             writer.write_context(build_context(participant, info, match_id, rank, mastery_data))
 
-    # Catch-up : matchs déjà complets grâce aux runs précédents
-    catchup = sorted(tracker.completed, key=lambda m: match_ts.get(m, 0), reverse=True)
-    for match_id in catchup:
-        generate_match(match_id)
-    if catchup:
-        logger.info(f"  Catch-up : {len(catchup)} matchs complets générés")
-
-    # Fetch par batch + génération au fil de l'eau
-    for i in range(0, len(to_fetch), batch_size):
-        batch = to_fetch[i : i + batch_size]
-        ranks_result, masteries_result = await asyncio.gather(
-            client.get_league_entries_batch(batch, platform),
-            client.get_champion_masteries_batch(batch, platform),
-        )
-
-        for puuid, entries in ranks_result.items():
+    async def fetch_ranks(puuids: list[str]) -> None:
+        if not puuids:
+            return
+        result = await client.get_league_entries_batch(puuids, platform)
+        for puuid, entries in result.items():
             if entries is not None:
                 soloq = next(
                     (e for e in entries if e.get("queueType") == "RANKED_SOLO_5x5"),
@@ -393,50 +442,93 @@ async def enrich_all(
                 )
                 store.set_rank(puuid, soloq)
                 ranks_map[puuid] = soloq
-        for puuid, masteries in masteries_result.items():
-            if masteries is not None:
-                store.set_masteries(puuid, masteries)
-
-        # Un joueur n'est « enrichi » que si ses DEUX endpoints ont réussi
-        newly_enriched = [
-            p
-            for p in batch
-            if ranks_result.get(p) is not None and masteries_result.get(p) is not None
-        ]
+                stats["ranks_fetched"] += 1
+            else:
+                stats["fetch_failures"] += 1
         store.commit()
 
-        newly_completed: list[str] = []
-        for puuid in newly_enriched:
-            newly_completed.extend(tracker.mark_enriched(puuid))
-        for match_id in newly_completed:
-            generate_match(match_id)
+    async def fetch_masteries(puuids: list[str]) -> None:
+        if not puuids or ranks_only:
+            return
+        result = await client.get_champion_masteries_batch(puuids, platform)
+        for puuid, masteries in result.items():
+            if masteries is not None:
+                store.set_masteries(puuid, masteries)
+                mastery_set.add(puuid)
+                stats["masteries_fetched"] += 1
+            else:
+                stats["fetch_failures"] += 1
+        store.commit()
 
-        done = len(tracker.completed)
+    # 3. Boucle par chunks de matchs (du plus récent au plus ancien)
+    for i in range(0, len(ordered_match_ids), matches_per_chunk):
+        chunk = ordered_match_ids[i : i + matches_per_chunk]
+
+        # Phase A — rangs manquants du chunk (dédoublonnés)
+        needing_ranks: list[str] = []
+        seen: set[str] = set()
+        for match_id in chunk:
+            for puuid in players_of(match_id):
+                if puuid not in ranks_map and puuid not in seen:
+                    seen.add(puuid)
+                    needing_ranks.append(puuid)
+        for j in range(0, len(needing_ranks), batch_size):
+            await fetch_ranks(needing_ranks[j : j + batch_size])
+
+        # Phase B — qualification, masteries des retenus, génération
+        for match_id in chunk:
+            if not rank_complete(match_id):
+                stats["matches_incomplete"] += 1
+                continue
+            stats["matches_rank_complete"] += 1
+            if not force and already_generated(match_id) and mastery_complete(match_id):
+                stats["matches_already_done"] += 1
+                continue
+            if not qualifies(match_id):
+                stats["matches_non_qualifying"] += 1
+                continue
+            stats["matches_qualifying"] += 1
+            if ranks_only:
+                continue
+            needing_masteries = [p for p in players_of(match_id) if p not in mastery_set]
+            for j in range(0, len(needing_masteries), batch_size):
+                await fetch_masteries(needing_masteries[j : j + batch_size])
+            if not mastery_complete(match_id):
+                stats["matches_incomplete"] += 1
+                continue
+            generate_match(match_id)
+            stats["matches_generated"] += 1
+
         logger.info(
-            f"  Batch {i // batch_size + 1}: {len(newly_enriched)}/{len(batch)} enrichis | "
-            f"{done}/{total_matches} matchs complets ({done / max(1, total_matches):.1%}) | "
-            f"{writer.generated} contextes générés"
+            f"  Chunk {i // matches_per_chunk + 1}/"
+            f"{(len(ordered_match_ids) + matches_per_chunk - 1) // matches_per_chunk} : "
+            f"{stats['matches_qualifying']} qualifiés, {stats['matches_generated']} générés | "
+            f"{writer.generated} contextes | requetes: {stats['ranks_fetched']} rangs, "
+            f"{stats['masteries_fetched']} masteries"
         )
 
     writer.close()
-    done = len(tracker.completed)
-    logger.info(
-        f"\nTerminé : {done}/{total_matches} matchs complets "
-        f"({done / max(1, total_matches):.1%}), {writer.generated} contextes générés, "
-        f"{writer.skipped} skippés (déjà présents)"
-    )
-    if done < total_matches:
-        logger.info(
-            f"  {total_matches - done} matchs incomplets (joueurs en échec de fetch) — "
-            "relance le script pour retenter"
-        )
-    return {
-        "matchs_total": total_matches,
-        "matchs_complets": done,
+    summary = {
+        "matchs_cibles": total,
+        "matchs_rang_complets": stats["matches_rank_complete"],
+        "matchs_qualifies": stats["matches_qualifying"],
+        "matchs_generes": stats["matches_generated"],
+        "matchs_deja_faits": stats["matches_already_done"],
+        "matchs_non_qualifies": stats["matches_non_qualifying"],
+        "matchs_incomplets": stats["matches_incomplete"],
         "contextes_générés": writer.generated,
         "contextes_skippés": writer.skipped,
-        "joueurs_to_fetch": len(to_fetch),
+        "requetes_rangs": stats["ranks_fetched"],
+        "requetes_masteries": stats["masteries_fetched"],
+        "echecs_fetch": stats["fetch_failures"],
     }
+    logger.info(f"\nTerminé : {summary}")
+    if stats["matches_incomplete"]:
+        logger.info(
+            f"  {stats['matches_incomplete']} matchs incomplets (échecs de fetch) — "
+            "relance le script pour retenter"
+        )
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -447,9 +539,9 @@ async def enrich_all(
 async def async_main() -> None:
     load_dotenv()
 
-    parser = argparse.ArgumentParser(description="Enrichissement batch des joueurs")
+    parser = argparse.ArgumentParser(description="Enrichissement batch des joueurs (entonnoir)")
     parser.add_argument("--platform", type=str, default="EUW1", choices=[p.name for p in Platform])
-    parser.add_argument("--batch-size", type=int, default=20, help="Joueurs par batch")
+    parser.add_argument("--batch-size", type=int, default=30, help="Joueurs max par requête batch")
     parser.add_argument("--max-concurrent", type=int, default=15, help="Requêtes concurrentes max")
     parser.add_argument(
         "--output-format",
@@ -463,7 +555,31 @@ async def async_main() -> None:
         action="store_true",
         help="Régénère les contextes déjà existants (défaut: skip incrémental)",
     )
+    parser.add_argument(
+        "--queues",
+        type=str,
+        default="",
+        help="Files à cibler séparées par virgules (ex: 420). Vide = toutes les files",
+    )
+    parser.add_argument(
+        "--min-rank",
+        type=str,
+        default="",
+        help=f"Tier minimum pour les DEUX équipes (ex: MASTER). Choix: {list(RANK_THRESHOLDS)}",
+    )
+    parser.add_argument(
+        "--ranks-only",
+        action="store_true",
+        help="Fetch les rangs et évalue la qualification sans masteries ni génération (diagnostic)",
+    )
     args = parser.parse_args()
+
+    queues = {int(q.strip()) for q in args.queues.split(",") if q.strip()} if args.queues else None
+    min_rank_tier = args.min_rank.strip() or None
+    if min_rank_tier and min_rank_tier.upper() not in RANK_THRESHOLDS:
+        parser.error(
+            f"--min-rank invalide : {min_rank_tier} (choisir parmi {list(RANK_THRESHOLDS)})"
+        )
 
     platform = Platform[args.platform]
 
@@ -479,6 +595,9 @@ async def async_main() -> None:
                 batch_size=args.batch_size,
                 output_format=args.output_format,
                 force=args.force,
+                queues=queues,
+                min_rank_tier=min_rank_tier,
+                ranks_only=args.ranks_only,
             )
 
 
