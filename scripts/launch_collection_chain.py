@@ -42,6 +42,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-matches", type=int, default=100000, help="Objectif de matchs")
     parser.add_argument("--seed-riot-ids", type=str, default="Quoicoubol#EUW")
+    parser.add_argument(
+        "--seed-file", type=str, default="", help="Fichier de seeds PUUIDs pour la collecte"
+    )
     parser.add_argument("--queues", type=str, default="400,420,430,440")
     parser.add_argument("--skip-collect", action="store_true", help="Saute la collecte")
     parser.add_argument("--skip-enrich", action="store_true", help="Saute l'enrichissement")
@@ -69,29 +72,24 @@ def main() -> None:
         launched_by=args.launched_by,
     ) as job:
         if not args.skip_collect:
-            run_stage(
-                [
-                    str(VENV_PYTHON),
-                    "-u",
-                    "-m",
-                    "src.data_collection.collect_fast",
-                    "--seed-riot-ids",
-                    args.seed_riot_ids,
-                    "--queues",
-                    args.queues,
-                    "--max-matches",
-                    str(args.max_matches),
-                    "--matches-per-summoner",
-                    "100",
-                    "--batch-size",
-                    "10",
-                    "--max-concurrent",
-                    "15",
-                ],
-                job,
-                0.05,
-                "Étape 1/2 : collecte de matchs en cours",
-            )
+            collect_cmd = [str(VENV_PYTHON), "-u", "-m", "src.data_collection.collect_fast"]
+            if args.seed_file:
+                collect_cmd += ["--seed-file", args.seed_file]
+            if args.seed_riot_ids:
+                collect_cmd += ["--seed-riot-ids", args.seed_riot_ids]
+            collect_cmd += [
+                "--queues",
+                args.queues,
+                "--max-matches",
+                str(args.max_matches),
+                "--matches-per-summoner",
+                "100",
+                "--batch-size",
+                "10",
+                "--max-concurrent",
+                "15",
+            ]
+            run_stage(collect_cmd, job, 0.05, "Étape 1/2 : collecte de matchs en cours")
 
         if not args.skip_enrich:
             enrich_cmd = [

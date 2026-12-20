@@ -217,6 +217,13 @@ def test_run_caps_queue_and_dedups_summoners(isolated_dirs):
     assert set(raw["processed_summoner_puuids"]) == collector.state["processed_summoner_puuids"]
 
 
+def test_load_seed_file(tmp_path):
+    """load_seed_file : 1 PUUID par ligne, commentaires et lignes vides ignorés."""
+    seed_file = tmp_path / "seeds.txt"
+    seed_file.write_text("# commentaire\npuuid-1\n\npuuid-2\n  \npuuid-3\n", encoding="utf-8")
+    assert collect_fast.load_seed_file(seed_file) == ["puuid-1", "puuid-2", "puuid-3"]
+
+
 def test_run_excludes_already_processed_summoners(isolated_dirs):
     """Un PUUID déjà requêté dans un run précédent n'est pas requêté à nouveau."""
     tmp_path = isolated_dirs

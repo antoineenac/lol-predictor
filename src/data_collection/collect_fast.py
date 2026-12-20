@@ -113,6 +113,17 @@ def save_match_raw(match_data: dict, match_id: str) -> None:
         json.dump(match_data, f, indent=2)
 
 
+def load_seed_file(path: Path) -> list[str]:
+    """Charge des PUUIDs seeds depuis un fichier (1 par ligne, # = commentaire)."""
+    puuids: list[str] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                puuids.append(line)
+    return puuids
+
+
 # ---------------------------------------------------------------------------
 # Collecteur async
 # ---------------------------------------------------------------------------
@@ -358,6 +369,12 @@ async def async_main() -> None:
         "--seed-riot-ids", type=str, default="", help='Riot IDs "Pseudo#TAG" séparés par virgules'
     )
     parser.add_argument("--seed-puuids", type=str, default="", help="PUUIDs séparés par virgules")
+    parser.add_argument(
+        "--seed-file",
+        type=str,
+        default="",
+        help="Fichier de PUUIDs seeds (1 par ligne, # = commentaire)",
+    )
     parser.add_argument("--max-matches", type=int, default=500, help="Nombre max de matchs")
     parser.add_argument(
         "--matches-per-summoner", type=int, default=100, help="Matchs par summoner (max 100)"
@@ -397,13 +414,17 @@ async def async_main() -> None:
     seed_puuids = []
     if args.seed_puuids:
         seed_puuids = [p.strip() for p in args.seed_puuids.split(",") if p.strip()]
+    if args.seed_file:
+        seed_puuids.extend(load_seed_file(Path(args.seed_file)))
 
     riot_ids = []
     if args.seed_riot_ids:
         riot_ids = [r.strip() for r in args.seed_riot_ids.split(",") if r.strip()]
 
     if not seed_puuids and not riot_ids:
-        logger.error('Aucun seed fourni ! Utilise --seed-riot-ids "Pseudo#TAG"')
+        logger.error(
+            'Aucun seed fourni ! Utilise --seed-riot-ids "Pseudo#TAG", --seed-puuids ou --seed-file'
+        )
         sys.exit(1)
 
     if args.dry_run:
