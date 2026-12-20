@@ -87,11 +87,11 @@ CHECKPOINT_INTERVAL = 10  # Sauvegarde le checkpoint tous les N matchs
 
 # Mapping queueId -> nom lisible
 QUEUE_NAMES = {
+    400: "Normal Draft",
     420: "Ranked SoloQ",
+    430: "Normal Blind",
     440: "Ranked Flex",
     450: "ARAM",
-    400: "Normal Draft",
-    430: "Normal Blind",
 }
 
 
@@ -175,12 +175,12 @@ class MatchCollector:
         client: RiotAPIClient,
         platform: Platform = Platform.EUW1,
         matches_per_summoner: int = DEFAULT_MATCHES_PER_SUMMONER,
-        queue_id: int = RANKED_SOLOQ_QUEUE_ID,
+        queue_ids: Optional[set[int]] = None,
     ):
         self.client = client
         self.platform = platform
         self.matches_per_summoner = matches_per_summoner
-        self.queue_id = queue_id
+        self.queue_ids = queue_ids  # None = toutes les files
         self.checkpoint = load_checkpoint()
 
         # Cache local pour éviter les appels redondants
@@ -299,9 +299,9 @@ class MatchCollector:
             match_data = self.client.get_match(match_id, self.platform)
             match = MatchDTO(**match_data)
 
-            # Vérifie que c'est bien un match de la file visée
-            if match.info.queueId != self.queue_id:
-                logger.debug(f"Match {match_id} ignoré (queue {match.info.queueId} != {self.queue_id})")
+            # Vérifie que c'est bien un match d'une file visée
+            if self.queue_ids is not None and match.info.queueId not in self.queue_ids:
+                logger.debug(f"Match {match_id} ignoré (queue {match.info.queueId} not in {self.queue_ids})")
                 return None
 
             # 2. Sauvegarde brute
@@ -355,7 +355,8 @@ class MatchCollector:
                 puuid,
                 platform=self.platform,
                 count=self.matches_per_summoner,
-                queue=self.queue_id,
+                # Pas de filtre queue côté API : on filtre client-side dans process_match
+                # pour supporter plusieurs files simultanément.
             )
         except RiotAPIError as e:
             logger.error(f"Impossible de récupérer les matchs de {display_name}: {e}")
@@ -491,10 +492,11 @@ def main() -> None:
         help="Plateforme Riot (défaut: EUW1)",
     )
     parser.add_argument(
-        "--queue",
-        type=int,
-        default=RANKED_SOLOQ_QUEUE_ID,
-        help=f"ID de la file (défaut: {RANKED_SOLOQ_QUEUE_ID} = Ranked SoloQ)",
+        "--queues",
+        type=str,
+        default="",
+        help="IDs de files séparés par des virgules (ex: 400,420,430,440). Vide = toutes les files. "
+             "400=Normal Draft, 420=Ranked SoloQ, 430=Normal Blind, 440=Ranked Flex, 450=ARAM",
     )
     parser.add_argument(
         "--dry-run",
@@ -527,11 +529,20 @@ def main() -> None:
         )
         sys.exit(1)
 
+    # Parse les queues
+    queue_ids: Optional[set[int]] = None
+    if args.queues:
+        queue_ids = {int(q.strip()) for q in args.queues.split(",") if q.strip()}
+
     if args.dry_run:
         logger.info("Mode DRY RUN — aucune requête API ne sera effectuée")
         logger.info(f"  Seeds: {len(seed_puuids)} PUUIDs + {len(riot_ids)} Riot IDs")
         logger.info(f"  Plateforme: {platform.value}")
-        logger.info(f"  File: {QUEUE_NAMES.get(args.queue, args.queue)}")
+        if queue_ids:
+            names = [QUEUE_NAMES.get(q, str(q)) for q in sorted(queue_ids)]
+            logger.info(f"  Files: {names}")
+        else:
+            logger.info("  Files: toutes")
         logger.info(f"  Objectif: {args.max_matches} matchs")
         return
 
@@ -559,7 +570,7 @@ def main() -> None:
         client=client,
         platform=platform,
         matches_per_summoner=args.matches_per_summoner,
-        queue_id=args.queue,
+        queue_ids=queue_ids,
     )
 
     try:

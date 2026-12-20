@@ -186,31 +186,45 @@ class TestRateLimiter:
         assert elapsed >= 0.4  # A attendu la fenêtre
 
     def test_updates_from_headers(self):
-        """Le rate limiter retient le ratio le plus strict des headers Riot."""
+        """Le rate limiter utilise la fenêtre courte (1s) et ignore les fenêtres longues."""
         limiter = RateLimiter(max_requests=20, window_seconds=1.0)
-        # Format Riot : "requêtes:secondes" — ici 20:1 et 100:120
-        # Ratios : 20 req/s et 0.83 req/s -> le plus strict est 0.83 -> borné à 1 req/s
+        # Format Riot : "20:1,100:120" — seule la fenêtre 1s est considérée
+        # (100:120 est ignorée car window > 2s, gérée par le retry 429)
         headers = {"X-App-Rate-Limit": "20:1,100:120"}
         limiter.update_from_headers(headers)
-        assert limiter.max_requests == 1
+        assert limiter.max_requests == 20  # 20:1 -> 20 req/s, borné [10, 20]
         assert limiter.window_seconds == 1.0
 
-    def test_updates_from_headers_keeps_strictest(self):
-        """Entre plusieurs limites, la plus conservative l'emporte."""
+    def test_updates_from_headers_ignores_long_windows(self):
+        """Les fenêtres > 2s sont ignorées (gérées par le retry 429)."""
         limiter = RateLimiter(max_requests=20, window_seconds=1.0)
         headers = {
-            "X-App-Rate-Limit": "100:120",   # 0.83 req/s
+            "X-App-Rate-Limit": "100:120",   # Ignoré (window > 2s)
             "X-Method-Rate-Limit": "20:1",   # 20 req/s
         }
         limiter.update_from_headers(headers)
-        assert limiter.max_requests == 1  # min(0.83, 20) borné à 1
+        assert limiter.max_requests == 20  # Seul 20:1 compte
+
+    def test_updates_from_headers_floor_at_10(self):
+        """Le débit ne descend jamais sous 10 req/s (plancher)."""
+        limiter = RateLimiter(max_requests=20, window_seconds=1.0)
+        headers = {"X-App-Rate-Limit": "5:1"}  # 5 req/s -> plancher à 10
+        limiter.update_from_headers(headers)
+        assert limiter.max_requests == 10
 
     def test_updates_from_headers_capped_at_20(self):
         """On ne monte jamais au-dessus de 20 req/s."""
         limiter = RateLimiter(max_requests=5, window_seconds=1.0)
-        headers = {"X-App-Rate-Limit": "1000:10"}  # 100 req/s
+        headers = {"X-App-Rate-Limit": "1000:1"}  # 1000 req/s -> plafonné à 20
         limiter.update_from_headers(headers)
         assert limiter.max_requests == 20
+
+    def test_updates_from_headers_no_short_window_keeps_current(self):
+        """Si aucune fenêtre courte, le débit actuel est conservé."""
+        limiter = RateLimiter(max_requests=5, window_seconds=1.0)
+        headers = {"X-App-Rate-Limit": "1000:10"}  # window=10 > 2s, ignoré
+        limiter.update_from_headers(headers)
+        assert limiter.max_requests == 5  # Inchangé
 
 
 # ---------------------------------------------------------------------------

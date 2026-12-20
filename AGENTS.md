@@ -54,7 +54,9 @@ Phase 4 (GPU uniquement) : voir `docs/jev_guide.md` pour zero-shot, finetune,
   retirés pour privacy) — ne pas les remettre en requis.
 - **`.gitignore`** : `/models/` ancré racine ; ne pas enlever le slash initial
   (sinon `src/models/` redevient ignoré).
-- **Rate limiter** : ratio le plus strict des headers Riot, borné 20 req/s.
+- **Rate limiter** : débit planché à 10 req/s (plafond 20) ; seules les fenêtres
+  ≤ 2 s des headers Riot fixent le débit instantané, les fenêtres longues
+  (ex. `100:120`) sont gérées par le retry sur 429.
 - **Loss JEV** : ne pas passer en padding à droite ; ne pas oublier que la KL
   de référence s'obtient via `disable_adapter_layers()` sur le même modèle.
 - Ne pas confondre `data/synthetic/` (tests) et `data/raw/` (vraies données).

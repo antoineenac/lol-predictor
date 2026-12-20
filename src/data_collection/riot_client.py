@@ -111,7 +111,7 @@ class RateLimiter:
         window_seconds: Durée de la fenêtre en secondes.
     """
 
-    max_requests: int = 20
+    max_requests: int = 10
     window_seconds: float = 1.0
     _timestamps: list[float] = field(default_factory=list)
 
@@ -135,10 +135,11 @@ class RateLimiter:
     def update_from_headers(self, headers: dict[str, str]) -> None:
         """Ajuste la limite depuis les headers de réponse Riot.
 
-        Riot envoie des limites au format "20:1,100:120" (requêtes:secondes)
-        dans X-App-Rate-Limit et X-Method-Rate-Limit. On retient le ratio
-        le plus strict (requêtes/seconde minimal), borné entre 1 et 20 req/s,
-        pour éviter les rafales suivies de longs blocages.
+        Riot envoie des limites au format "20:1,100:120" (requêtes:secondes).
+        On utilise uniquement la fenêtre la plus courte (1s) pour fixer le
+        débit instantané, en ignorant les fenêtres longues (ex: 100:120) qui
+        sont gérées par le retry sur 429. Plancher à 10 req/s pour exploiter
+        le burst autorisé par les clés dev.
         """
         best_ratio: Optional[float] = None
         for header_name in ("X-App-Rate-Limit", "X-Method-Rate-Limit"):
@@ -148,16 +149,19 @@ class RateLimiter:
             for segment in raw.split(","):
                 try:
                     count, window = segment.strip().split(":")
-                    ratio = int(count) / float(window)
+                    window_f = float(window)
+                    # Ignore les fenêtres > 2s : elles sont gérées par le retry 429
+                    if window_f > 2.0:
+                        continue
+                    ratio = int(count) / window_f
                     if best_ratio is None or ratio < best_ratio:
                         best_ratio = ratio
                 except (ValueError, ZeroDivisionError):
                     continue
 
         if best_ratio is not None:
-            # Borne entre 1 et 20 req/s : on ne monte jamais au-dessus de la
-            # limite dev standard, et on garde une fenêtre de 1s simple.
-            new_max = int(max(1, min(20, best_ratio)))
+            # Plancher à 10 req/s, plafond à 20 req/s (limite dev standard).
+            new_max = int(max(10, min(20, best_ratio)))
             if new_max != self.max_requests:
                 logger.info(f"Rate limit ajusté: {new_max} req/s (header Riot)")
                 self.max_requests = new_max
@@ -185,7 +189,7 @@ class RiotAPIClient:
         platform: Platform = Platform.EUW1,
         max_retries: int = 3,
         base_delay: float = 1.0,
-        rate_limit_requests: int = 20,
+        rate_limit_requests: int = 10,
         rate_limit_window: float = 1.0,
         timeout: float = 10.0,
     ):
