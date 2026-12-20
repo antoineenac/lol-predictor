@@ -19,7 +19,6 @@ import argparse
 import logging
 import math
 import os
-import re
 from array import array
 from pathlib import Path
 
@@ -28,6 +27,8 @@ os.environ.setdefault("HF_HUB_DISABLE_KERNELS", "1")
 
 import torch
 from torch.utils.data import DataLoader, Dataset
+
+from src.data_collection.corpus import split_corpus_docs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,8 +72,9 @@ class LoLTextDataset(Dataset):
                 continue
             logger.info(f"Chargement de {filepath.name}...")
             content = filepath.read_text(encoding="utf-8", errors="ignore")
-            # Documents séparés par des lignes vides
-            docs = [d.strip() for d in re.split(r"\n\s*\n", content) if d.strip()]
+            # Documents séparés par le délimiteur <<<DOC>>> (format actuel)
+            # ou par lignes vides (format legacy) — voir corpus.split_corpus_docs
+            docs = split_corpus_docs(content)
             for doc in docs:
                 if len(doc) < min_doc_chars:
                     continue

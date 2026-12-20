@@ -44,6 +44,9 @@ from tenacity import (
     wait_exponential,
 )
 
+from src.data_collection.corpus import DOC_DELIM, split_corpus_docs
+from src.utils.job_registry import track_job
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -74,6 +77,10 @@ class RateLimitError(ScrapeError):
 
 class SourceUnavailableError(ScrapeError):
     """Source injoignable (5xx/timeout) après plusieurs essais (retryable)."""
+
+
+class TransientAPIError(ScrapeError):
+    """Erreur API transitoire (422 observé en live puis succès au retry)."""
 
 
 # ---------------------------------------------------------------------------
@@ -161,10 +168,8 @@ def _load_seen(output_file: Path) -> set[str]:
     seen: set[str] = set()
     if output_file.exists():
         content = output_file.read_text(encoding="utf-8", errors="ignore")
-        for block in re.split(r"\n\s*\n", content):
-            block = block.strip()
-            if block:
-                seen.add(_hash_text(block))
+        for block in split_corpus_docs(content):
+            seen.add(_hash_text(block))
         seen_file.write_text("\n".join(sorted(seen)) + "\n", encoding="utf-8")
         logger.info(f"Index .seen initialisé depuis {output_file.name} ({len(seen)} blocs)")
     return seen
@@ -200,7 +205,9 @@ def save_text(texts: list[str], output_file: Path, min_length: int = 100, dedup:
                     continue
                 seen.add(h)
                 new_hashes.append(h)
-            f.write(text + "\n\n")
+            # Format corpus : ligne délimiteur avant chaque document (non ambigu,
+            # contrairement à la séparation par lignes vides du format legacy)
+            f.write(DOC_DELIM + "\n" + text + "\n")
             count += 1
 
     if dedup and new_hashes:
@@ -241,21 +248,31 @@ class _BaseScraper:
 
     @retry(
         retry=retry_if_exception_type(
-            (requests.ConnectionError, requests.Timeout, RateLimitError, SourceUnavailableError)
+            (
+                requests.ConnectionError,
+                requests.Timeout,
+                RateLimitError,
+                SourceUnavailableError,
+                TransientAPIError,
+            )
         ),
         wait=wait_exponential(multiplier=1, min=1, max=30),
         stop=stop_after_attempt(5),
         reraise=True,
     )
     def _get_json(self, url: str, params: dict) -> dict:
-        """GET JSON avec erreurs typées : 429/5xx retryables, 4xx non retryable."""
+        """GET JSON avec erreurs typées : 429/422/5xx retryables, autre 4xx non."""
         resp = self.session.get(url, params=params, timeout=30)
+        body = resp.text[:200] if resp.status_code >= 400 else ""
         if resp.status_code == 429:
-            raise RateLimitError(f"HTTP 429 sur {url}")
+            raise RateLimitError(f"HTTP 429 sur {url} | {body}")
+        if resp.status_code == 422:
+            # Observé en live comme transitoire (même requête OK au retry)
+            raise TransientAPIError(f"HTTP 422 sur {url} | {body}")
         if resp.status_code >= 500:
-            raise SourceUnavailableError(f"HTTP {resp.status_code} sur {url}")
+            raise SourceUnavailableError(f"HTTP {resp.status_code} sur {url} | {body}")
         if resp.status_code >= 400:
-            raise ScrapeError(f"HTTP {resp.status_code} sur {url} (non retryable)")
+            raise ScrapeError(f"HTTP {resp.status_code} sur {url} (non retryable) | {body}")
         try:
             return resp.json()
         except ValueError as e:
@@ -533,6 +550,7 @@ class RedditScraper(_BaseScraper):
         seen_ids: set[str] = set()
         page = 0
         stall_count = 0
+        empty_retries = 0
 
         while True:
             page += 1
@@ -557,7 +575,13 @@ class RedditScraper(_BaseScraper):
 
             items = data.get("data") or []
             if not items:
+                # Réponse vide transitoire observée en live : une seconde chance
+                if empty_retries < 1:
+                    empty_retries += 1
+                    time.sleep(max(delay, 0.5) * 2)
+                    continue
                 break
+            empty_retries = 0
 
             new_items = []
             max_created = cursor or 0
@@ -618,6 +642,7 @@ class RedditScraper(_BaseScraper):
         seen_ids: set[str] = set()
         page = 0
         stall_count = 0
+        empty_retries = 0
 
         while True:
             page += 1
@@ -642,7 +667,13 @@ class RedditScraper(_BaseScraper):
 
             items = data.get("data") or []
             if not items:
+                # Réponse vide transitoire observée en live : une seconde chance
+                if empty_retries < 1:
+                    empty_retries += 1
+                    time.sleep(max(delay, 0.5) * 2)
+                    continue
                 break
+            empty_retries = 0
 
             new_items = []
             max_created = cursor or 0
@@ -817,53 +848,65 @@ def main() -> None:
     start = parse_date(args.start)
     end = parse_date(args.end)
 
-    if args.source in ("wiki", "all"):
-        logger.info("=== Scraping LoL Wiki (champions, extracts) ===")
-        scraper = LoLWikiScraper(delay=args.delay)
-        scraper.scrape_champions(
-            limit=args.limit,
-            output_file=output_dir / "wiki_champions.txt",
-        )
-
-    if args.source in ("deep", "all"):
-        logger.info("=== Scraping LoL Wiki (deep: runes, items, mécaniques) ===")
-        scraper = LoLWikiScraper(delay=args.delay)
-        cats = args.categories.split(",") if args.categories else None
-        scraper.scrape_deep(categories=cats, output_dir=output_dir)
-
-    if args.source in ("spells", "all"):
-        logger.info("=== Scraping sorts détaillés (Data Dragon) ===")
-        scraper = LoLWikiScraper(delay=0.3)
-        scraper.scrape_spells_detailed(
-            output_file=output_dir / "wiki_spells_detailed.txt",
-            limit=args.limit if args.limit != 50 else None,
-        )
-
+    objective = f"Scraping {args.source}"
     if args.source in ("reddit", "all"):
-        logger.info("=== Scraping Reddit (pagination temporelle) ===")
-        scraper = RedditScraper(delay=max(args.delay, 1.0))
-        scraper.scrape_subreddit_history(
-            subreddit=args.subreddit,
-            start=start,
-            end=end,
-            min_score=args.min_score,
-            min_length=args.min_length,
-            include_posts=not args.no_posts,
-            max_comments=args.max_comments,
-            output_file=output_dir / f"reddit_{args.subreddit}.txt",
-            resume=not args.no_resume,
-        )
+        objective += f" r/{args.subreddit}"
+        if start:
+            objective += f" depuis {args.start}"
 
-    # Summary (approximation ; comptage réel : python -m src.data_collection.count_tokens)
-    logger.info("\n=== Corpus texte actuel (approx bytes/4) ===")
-    total_approx = 0
-    for f in sorted(output_dir.glob("*.txt")):
-        size = f.stat().st_size
-        approx_tokens = size // 4
-        total_approx += approx_tokens
-        logger.info(f"  {f.name}: {size / 1e6:.1f} MB (~{approx_tokens:,} tokens)")
-    logger.info(f"  TOTAL: ~{total_approx:,} tokens (cible: 100M+)")
-    logger.info("Comptage réel : python -m src.data_collection.count_tokens")
+    # Registre de jobs (règle projet) : launched_by via env JOB_LAUNCHED_BY
+    with track_job(script="data_collection.scrape_lol", objective=objective) as job:
+        if args.source in ("wiki", "all"):
+            logger.info("=== Scraping LoL Wiki (champions, extracts) ===")
+            job.set_message("wiki champions")
+            scraper = LoLWikiScraper(delay=args.delay)
+            scraper.scrape_champions(
+                limit=args.limit,
+                output_file=output_dir / "wiki_champions.txt",
+            )
+
+        if args.source in ("deep", "all"):
+            logger.info("=== Scraping LoL Wiki (deep: runes, items, mécaniques) ===")
+            job.set_message("wiki deep")
+            scraper = LoLWikiScraper(delay=args.delay)
+            cats = args.categories.split(",") if args.categories else None
+            scraper.scrape_deep(categories=cats, output_dir=output_dir)
+
+        if args.source in ("spells", "all"):
+            logger.info("=== Scraping sorts détaillés (Data Dragon) ===")
+            job.set_message("sorts Data Dragon")
+            scraper = LoLWikiScraper(delay=0.3)
+            scraper.scrape_spells_detailed(
+                output_file=output_dir / "wiki_spells_detailed.txt",
+                limit=args.limit if args.limit != 50 else None,
+            )
+
+        if args.source in ("reddit", "all"):
+            logger.info("=== Scraping Reddit (pagination temporelle) ===")
+            job.set_message(f"reddit r/{args.subreddit}")
+            scraper = RedditScraper(delay=max(args.delay, 1.0))
+            scraper.scrape_subreddit_history(
+                subreddit=args.subreddit,
+                start=start,
+                end=end,
+                min_score=args.min_score,
+                min_length=args.min_length,
+                include_posts=not args.no_posts,
+                max_comments=args.max_comments,
+                output_file=output_dir / f"reddit_{args.subreddit}.txt",
+                resume=not args.no_resume,
+            )
+
+        # Summary (approximation ; comptage réel : python -m src.data_collection.count_tokens)
+        logger.info("\n=== Corpus texte actuel (approx bytes/4) ===")
+        total_approx = 0
+        for f in sorted(output_dir.glob("*.txt")):
+            size = f.stat().st_size
+            approx_tokens = size // 4
+            total_approx += approx_tokens
+            logger.info(f"  {f.name}: {size / 1e6:.1f} MB (~{approx_tokens:,} tokens)")
+        logger.info(f"  TOTAL: ~{total_approx:,} tokens (cible: 100M+)")
+        logger.info("Comptage réel : python -m src.data_collection.count_tokens")
 
 
 if __name__ == "__main__":

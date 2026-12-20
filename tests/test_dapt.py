@@ -15,6 +15,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.data_collection.corpus import DOC_DELIM
 from src.models.jev.dapt import LoLTextDataset, collate_fn
 
 
@@ -106,3 +107,14 @@ class TestLoLTextDatasetPacking:
         assert ds.num_docs == 2
         assert ds.total_tokens == 122  # 60+1 + 60+1
         assert len(ds) == 2
+
+    def test_format_delim_multi_paragraphes(self, tmp_path):
+        """Le dataset découpe sur <<<DOC>>> et préserve les paragraphes internes."""
+        f = tmp_path / "corpus_delim.txt"
+        doc1 = " ".join(["alpha"] * 10) + "\n\n" + " ".join(["beta"] * 10)
+        doc2 = " ".join(["gamma"] * 10)
+        f.write_text(f"{DOC_DELIM}\n{doc1}\n{DOC_DELIM}\n{doc2}\n", encoding="utf-8")
+        ds = LoLTextDataset([f], FakeTokenizer(), max_length=512)
+        # doc1 = 20 tokens (paragraphes concaténés) + EOS, doc2 = 10 + EOS
+        assert ds.num_docs == 2
+        assert ds.total_tokens == 32

@@ -17,6 +17,8 @@ import json
 import logging
 from pathlib import Path
 
+from src.data_collection.corpus import DOC_DELIM
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -35,7 +37,7 @@ def count_file_tokens(path: Path, tokenizer) -> int:
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
-            if not line:
+            if not line or line == DOC_DELIM:
                 continue
             total += len(tokenizer.encode(line, add_special_tokens=False))
     return total

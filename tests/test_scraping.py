@@ -16,11 +16,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.data_collection.count_tokens import count_corpus
+from src.data_collection.corpus import DOC_DELIM, split_corpus_docs
 from src.data_collection.scrape_lol import (
     LoLWikiScraper,
     RateLimitError,
     RedditScraper,
     ScrapeError,
+    TransientAPIError,
     clean_html,
     clean_reddit_text,
     is_bot_comment,
@@ -56,6 +58,27 @@ class TestCleanHtml:
 
     def test_entites(self):
         assert clean_html("A &amp; B &lt; C &nbsp;D") == "A & B < C D"
+
+
+class TestSplitCorpusDocs:
+    def test_format_delim_multi_paragraphes(self):
+        content = (
+            f"{DOC_DELIM}\npremier paragraphe\n\ndeuxième paragraphe du doc 1\n"
+            f"{DOC_DELIM}\ndoc 2 court\n"
+        )
+        docs = split_corpus_docs(content)
+        assert len(docs) == 2
+        assert "premier paragraphe" in docs[0]
+        assert "deuxième paragraphe" in docs[0]  # lignes vides internes préservées
+        assert docs[1] == "doc 2 court"
+
+    def test_format_legacy_lignes_vides(self):
+        content = "doc un\n\ndoc deux\n\n\ndoc trois\n"
+        assert split_corpus_docs(content) == ["doc un", "doc deux", "doc trois"]
+
+    def test_contenu_vide(self):
+        assert split_corpus_docs("") == []
+        assert split_corpus_docs("\n\n\n") == []
 
 
 class TestCleanRedditText:
@@ -118,6 +141,25 @@ class TestSaveText:
         text = "un texte unique et suffisamment long"
         save_text([text], out, min_length=10, dedup=False)
         assert save_text([text], out, min_length=10, dedup=False) == 1
+
+    def test_format_delim_ecrit(self, tmp_path):
+        out = tmp_path / "corpus.txt"
+        save_text(["un texte assez long pour passer"], out, min_length=10)
+        assert DOC_DELIM in out.read_text(encoding="utf-8")
+
+    def test_dedup_multi_paragraphes_apres_reinit_seen(self, tmp_path):
+        """Régression : un texte multi-paragraphes ré-écrit après suppression de
+        l'index .seen ne doit PAS être dupliqué (le découpage par délimiteur
+        reconstruit les hashes corrects, contrairement à l'ancien format)."""
+        out = tmp_path / "corpus.txt"
+        text = "premier paragraphe assez long\n\ndeuxième paragraphe tout aussi long"
+        assert save_text([text], out, min_length=10) == 1
+        # On supprime l'index .seen → sa ré-initialisation depuis le fichier
+        # doit retrouver le hash du texte complet (grâce au délimiteur)
+        (tmp_path / "corpus.txt.seen").unlink()
+        assert save_text([text], out, min_length=10) == 0
+        content = out.read_text(encoding="utf-8")
+        assert content.count("premier paragraphe") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +313,34 @@ class TestRedditPagination:
         with pytest.raises(ScrapeError) as exc_info:
             RedditScraper._get_json.__wrapped__(scraper, "http://x", {})
         assert "non retryable" in str(exc_info.value)
+
+    def test_422_transitoire_avec_corps(self):
+        """Un 422 lève TransientAPIError (retryable) avec le corps dans le message."""
+        scraper = RedditScraper(delay=0)
+        resp = MagicMock(status_code=422)
+        resp.text = '{"error": "invalid after"}'
+        scraper.session.get = MagicMock(return_value=resp)
+        with pytest.raises(TransientAPIError) as exc_info:
+            RedditScraper._get_json.__wrapped__(scraper, "http://x", {})
+        assert isinstance(exc_info.value, ScrapeError)
+        assert "invalid after" in str(exc_info.value)
+
+    def test_page_vide_transitoire_retente(self):
+        """Une page vide suivie d'une page remplie : la pagination continue."""
+        scraper = RedditScraper(delay=0)
+        scraper._get_json = MagicMock(side_effect=[
+            {"data": []},                                   # vide transitoire
+            {"data": [_comment("c1", 1000)]},               # retry OK (dernière page)
+        ])
+        comments = list(scraper.iter_comments("testsub"))
+        assert [c["id"] for c in comments] == ["c1"]
+        assert scraper._get_json.call_count == 2
+
+    def test_deux_pages_vides_consecutives_arretent(self):
+        scraper = RedditScraper(delay=0)
+        scraper._get_json = MagicMock(return_value={"data": []})
+        assert list(scraper.iter_comments("testsub")) == []
+        assert scraper._get_json.call_count == 2  # 1 essai + 1 retry
 
 
 # ---------------------------------------------------------------------------
