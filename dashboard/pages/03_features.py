@@ -304,7 +304,12 @@ def main() -> None:
         }
         for fam, cols in sorted(families.items(), key=lambda kv: -len(kv[1]))
     ]
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    st.dataframe(
+        pd.DataFrame(rows),
+        width="stretch",
+        hide_index=True,
+        height=35 * (len(rows) + 1) + 10,  # hauteur adaptée : pas de scroll vertical
+    )
 
     with st.expander(f"📖 Dictionnaire complet des {len(df.columns)} colonnes"):
         dictionary = pd.DataFrame(

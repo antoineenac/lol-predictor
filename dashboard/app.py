@@ -36,6 +36,8 @@ PAGES = [
     st.Page("pages/05_jev.py", title="Modèle JEV", icon="🧠"),
     st.Page("pages/06_comparaison.py", title="Comparaison", icon="⚖️"),
     st.Page("pages/07_scripts.py", title="Scripts", icon="⚙️"),
+    st.Page("pages/08_scraping.py", title="Scraping", icon="🕷️"),
+    st.Page("pages/09_dapt.py", title="DAPT", icon="🎓"),
 ]
 
 st.navigation(PAGES).run()
