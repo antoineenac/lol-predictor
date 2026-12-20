@@ -16,6 +16,15 @@
   pour éviter de re-télécharger un match déjà fetché.
 - **Checkpoint** : toute collecte longue doit sauvegarder `checkpoint.json`
   (reprise sur incident). Ne pas casser ce mécanisme.
+- **Store d'enrichissement** : `data/raw/enrichment.db` (SQLite incrémental via
+  `EnrichmentStore`) remplace l'ancien `enrichment_cache.json` monolithique.
+  Ne pas réintroduire de cache réécrit en entier à chaque batch. L'ancien
+  fichier JSON est migré automatiquement au premier run puis supprimable.
+- **Dédup summoners persistante** : `processed_summoner_puuids` dans
+  `checkpoint_fast.json` empêche de requêter deux fois le même PUUID, même
+  entre deux runs. Ne pas le retirer.
+- **File BFS bornée** : `--max-queue-size` (défaut 20000) dans `collect_fast`.
+  Ne pas laisser la file d'exploration exploser.
 
 ## Conventions
 
