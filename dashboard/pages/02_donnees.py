@@ -130,8 +130,9 @@ def main() -> None:
     with cols[2]:
         card(
             "📚 Corpus texte (data/text/)",
-            "Wiki LoL, Reddit (r/leagueoflegends, r/summonerschool), Data Dragon "
-            "(champions, items, sorts) : texte de contexte pour les prompts du modèle JEV.",
+            "Wiki LoL officiel, Reddit (Arctic Shift), Data Dragon : corpus de "
+            "**~34M tokens** pour le **DAPT** (adaptation de domaine du LLM — "
+            "voir pages Scraping et DAPT). Cible : 100M tokens.",
         )
 
     # ------------------------------------------------------------------
