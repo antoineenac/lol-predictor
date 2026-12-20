@@ -20,7 +20,7 @@ est la cible figée (1B en stretch goal, coût compute ~plusieurs jours).
 
 | Fichier | Tokens | Remarque |
 |---------|--------|----------|
-| esports_games.txt | 20.81M | 88% du corpus mais template répétitif (139K lignes quasi identiques, champ patch vide) — diversité effective faible, non reproductible (aucun script versionné) |
+| ~~esports_games.txt~~ | ~~20.81M~~ | **ARCHIVÉ 2026-12-20** dans `data/text/_archive_esports/` (hors corpus) — template répétitif, orphelin, 53% du corpus pour la moins diverse des sources |
 | wiki_champions.txt | 1.88M | Ancienne version Fandom : boilerplate + doublons (672 lignes/364 uniques). À régénérer avec le nouveau scraper (wiki officiel) |
 | wiki_spells_detailed.txt | 0.37M | Data Dragon, propre |
 | wiki_mechanics.txt | 0.25M | Ancienne version Fandom |
@@ -52,7 +52,7 @@ est la cible figée (1B en stretch goal, coût compute ~plusieurs jours).
 | Wiki officiel Riot (wiki.leagueoflegends.com) — extracts | ~2–5M tokens | Haute | ✅ Scraper basculé dessus (Fandom n'a pas TextExtracts) |
 | Patch notes archives (Riot) | ~1–5M tokens | Moyenne | ⬜ Phase 2 |
 | Liquipedia (API officielle) | ~500K–2M tokens | Moyenne | ⬜ Phase 2 |
-| esports_games régénéré (script versionné) | ~20M tokens | Basse | ⬜ Phase 2 (ou déprécier) |
+| esports_games régénéré (script versionné) | ~20M tokens | Basse | ⬜ Phase 2 (archivé en attendant) |
 
 Voir `docs/scraping_plan.md` pour le plan complet et les commandes.
 

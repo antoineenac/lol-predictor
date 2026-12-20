@@ -1,8 +1,9 @@
 # Sources de scraping — référence pour le dashboard
 
 > Document de référence unique pour la page « Scraping » du dashboard.
-> Chiffres mesurés le **2026-12-20 à 22:37** (corpus en croissance live :
-> 114,7 MB / **34,0M tokens réels**, 34 % de la cible 100M).
+> Chiffres mesurés le **2026-12-20 à 22:37** (corpus en croissance live).
+> **Mise à jour 23:55** : `esports_games.txt` archivé (voir Source 4) — le corpus
+> actif ne contient plus que Reddit + wiki + Data Dragon.
 > Pour rafraîchir les volumes : `python -m src.data_collection.count_tokens`
 > (tokenizer Qwen2.5-3B-Instruct, comptage réel).
 
@@ -47,16 +48,17 @@
 | **Script** | `scrape_lol.py` (`LoLWikiScraper.scrape_spells_detailed`) via `scrape_massive.py --wiki`. ⚠️ `champions_data_dragon.txt` et `items_data_dragon.txt` sont **orphelins** : générés par un script ad-hoc d'une session précédente, non versionné dans le repo |
 | **Usage** | Corpus **DAPT** |
 
-## Source 4 : `esports_games.txt` — origine non reproductible ⚠️
+## Source 4 : `esports_games.txt` — **ARCHIVÉ** (décision 2026-12-20) ⚠️
 
 | # | Détail |
-|---|--------|
-| **Origine** | **Aucun script du repo ne le génère** (fichier orphelin, probable dataset HuggingFace d'une session précédente — mention « dataset HF » dans le docstring de `dapt.py`) |
-| **Contenu** | 139 119 lignes, une par match esports, template fixe (« Match de League of Legends esports, patch , tournoi X. TeamA (côté bleu) contre TeamB… Picks/Bans… Le vainqueur est… Durée »). Champ `patch` **vide**, diversité linguistique quasi nulle |
-| **Volume** | 57,68 MB / 139 119 docs / **20,8M tokens = 61 % du corpus actuel** mais faible diversité effective |
+|---|---|
+| **Origine** | **Aucun script du repo ne le générait** (fichier orphelin, probable dataset HuggingFace d'une session précédente — mention « dataset HF » dans le docstring de `dapt.py`) |
+| **Contenu** | 139 119 lignes, une par match esports, template fixe (« Match de League of Legends esports, patch , tournoi X. TeamA (côté bleu) contre TeamB… Picks/Bans… Le vainqueur est… Durée »). Diversité factuelle réelle (équipes, picks/bans, patches 2018→2025) mais **structure de phrase identique 139 000 fois** |
+| **Volume** | 57,68 MB / 139 119 docs / **20,8M tokens** — représentait ~53 % du corpus avec la plus faible diversité |
 | **Format** | Legacy, une ligne par match |
 | **Script** | Aucun (orphelin) |
-| **Usage** | Corpus DAPT actuellement, mais **candidat à dépréciation/régénération** (Phase 2 de `docs/scraping_plan.md`) — la collecte Reddit compense largement |
+| **Décision** | **Archivé le 2026-12-20** dans `data/text/_archive_esports/` (hors corpus DAPT, `dapt.py` ne lit que `data/text/*.txt` à plat). Raisons : poids excessif (53 % du corpus) pour la source la moins diverse, template répétitif, fichier non reproductible. Réversible. Candidate à **régénération propre** (script versionné, templates diversifiés) en Phase 2 de `docs/scraping_plan.md` si besoin. La collecte Reddit compense (~5M tokens/h de meilleure qualité) |
+| **Usage** | ~~Corpus DAPT~~ → **hors corpus depuis l'archivage** |
 
 ---
 
@@ -84,4 +86,8 @@ de Qwen2.5-3B-Instruct via `src/models/jev/dapt.py`, packing en chunks de
 de matchs (`data/processed/jev_dataset.jsonl`), **pas** du scraping.
 
 **Cible corpus : 100M tokens** — état au 2026-12-20 22:37 : 114,7 MB /
-**34,0M tokens réels (34,0 %)**, croissance ~5M tokens/h via Reddit.
+34,0M tokens réels (34,0 %), croissance ~5M tokens/h via Reddit.
+**Après archivage d'`esports_games.txt` (23:55)** : le corpus actif ne contient
+plus que Reddit + wiki officiel + Data Dragon (~19M tokens au moment de
+l'archivage, en croissance rapide). Les archives (`_archive_fandom/`,
+`_archive_esports/`) sont hors corpus et hors comptage.
