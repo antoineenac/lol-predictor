@@ -82,7 +82,10 @@ def jobs_panel() -> None:
         status = job["effective_status"]
         with st.container(border=True):
             head = st.columns([3, 1])
-            head[0].markdown(f"**`{job.get('script', '?')}`**  {_pill(status)}")
+            head[0].markdown(
+                f"**`{job.get('script', '?')}`**  {_pill(status)}",
+                unsafe_allow_html=True,
+            )
             head[1].markdown(
                 f"<div style='text-align:right; color:{TEXT}; font-size:0.85em;'>"
                 f"lancé par <b>{job.get('launched_by', '?')}</b><br/>"
