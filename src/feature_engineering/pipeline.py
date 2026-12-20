@@ -131,13 +131,68 @@ def impute_missing(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# Seuils de rang (tier_numeric * 400 = score minimum du tier)
+RANK_THRESHOLDS = {
+    "IRON": 0,
+    "BRONZE": 400,
+    "SILVER": 800,
+    "GOLD": 1200,
+    "PLATINUM": 1600,
+    "EMERALD": 2000,
+    "DIAMOND": 2400,
+    "MASTER": 2800,
+    "GRANDMASTER": 3200,
+    "CHALLENGER": 3600,
+}
+
+
+def filter_by_min_rank(df: pd.DataFrame, min_tier: str = "MASTER") -> pd.DataFrame:
+    """Filtre les matchs où les DEUX équipes ont un rang moyen >= min_tier.
+
+    Args:
+        df: Dataset avec colonnes blue_rank_score_mean et red_rank_score_mean.
+        min_tier: Tier minimum (ex: "MASTER", "DIAMOND").
+
+    Returns:
+        DataFrame filtré.
+    """
+    threshold = RANK_THRESHOLDS.get(min_tier.upper(), 0)
+    if threshold == 0:
+        return df
+
+    blue_col = "blue_rank_score_mean"
+    red_col = "red_rank_score_mean"
+    if blue_col not in df.columns or red_col not in df.columns:
+        logger.warning(f"Colonnes {blue_col}/{red_col} absentes, filtre ignoré")
+        return df
+
+    # Les deux équipes doivent atteindre le seuil
+    # (unranked = score 0 ou NaN → exclus automatiquement)
+    mask = (df[blue_col] >= threshold) & (df[red_col] >= threshold)
+    filtered = df[mask].copy()
+    logger.info(
+        f"Filtre rang >= {min_tier} ({threshold}+) : "
+        f"{len(filtered):,}/{len(df):,} matchs conservés ({len(filtered)/max(1,len(df)):.1%})"
+    )
+    return filtered
+
+
 def run_pipeline(
     raw_dir: Path = DATA_RAW,
     output_dir: Path = DATA_PROCESSED,
     history_window: int = 10,
     min_champion_games: int = 5,
+    min_rank_tier: str | None = None,
 ) -> pd.DataFrame:
-    """Exécute le pipeline complet et sauvegarde le dataset."""
+    """Exécute le pipeline complet et sauvegarde le dataset.
+
+    Args:
+        raw_dir: Dossier des données brutes.
+        output_dir: Dossier de sortie.
+        history_window: Fenêtre d'historique joueur.
+        min_champion_games: Min matchs pour winrate champion.
+        min_rank_tier: Tier minimum pour filtrer (ex: "MASTER"). None = pas de filtre.
+    """
     logger.info("=" * 60)
     logger.info("Pipeline de feature engineering — démarrage")
     logger.info("=" * 60)
@@ -165,6 +220,10 @@ def run_pipeline(
     dataset = add_differential_features(dataset)
     dataset = impute_missing(dataset)
 
+    # 6. Filtre par rang minimum (optionnel)
+    if min_rank_tier:
+        dataset = filter_by_min_rank(dataset, min_rank_tier)
+
     # Colonnes à exclure des features (identifiants, label, brute non pre-match)
     exclude_cols = {"match_id", "blue_win", "game_creation_timestamp"}
     id_cols = [c for c in dataset.columns if c.endswith("_champion_name")]
@@ -175,17 +234,18 @@ def run_pipeline(
 
     # Sauvegarde
     output_dir.mkdir(parents=True, exist_ok=True)
-    full_path = output_dir / "match_features_full.parquet"
+    suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
+    full_path = output_dir / f"match_features_full{suffix}.parquet"
     dataset.to_parquet(full_path, index=False)
 
-    ml_path = output_dir / "match_dataset.parquet"
+    ml_path = output_dir / f"match_dataset{suffix}.parquet"
     # game_creation_timestamp est conserve pour permettre les splits temporels
     # (colonne technique, exclue des features par les scripts d'entraînement)
     ml_dataset = dataset[["match_id", "blue_win", "game_creation_timestamp"] + feature_cols]
     ml_dataset.to_parquet(ml_path, index=False)
 
     # CSV pour inspection rapide
-    ml_dataset.head(100).to_csv(output_dir / "match_dataset_sample.csv", index=False)
+    ml_dataset.head(100).to_csv(output_dir / f"match_dataset{suffix}_sample.csv", index=False)
 
     logger.info(f"\nSauvegardé : {ml_path}")
     logger.info(f"Label balance : blue wins = {dataset['blue_win'].mean():.1%}")
@@ -194,4 +254,10 @@ def run_pipeline(
 
 
 if __name__ == "__main__":
-    run_pipeline()
+    import argparse
+    parser = argparse.ArgumentParser(description="Pipeline de feature engineering")
+    parser.add_argument("--min-rank", type=str, default=None,
+                        choices=list(RANK_THRESHOLDS.keys()),
+                        help="Tier minimum pour filtrer les matchs (ex: MASTER)")
+    args = parser.parse_args()
+    run_pipeline(min_rank_tier=args.min_rank)

@@ -26,17 +26,21 @@ TIER_NUMERIC = {
 DIVISION_NUMERIC = {"IV": 0, "III": 1, "II": 2, "I": 3}
 
 
+try:
+    from .context_io import load_player_contexts as _load_contexts
+except ImportError:
+    from context_io import load_player_contexts as _load_contexts
+
+
 def load_player_contexts(players_dir: Path) -> pd.DataFrame:
-    """Charge tous les contextes joueurs (data/raw/players/*.json) en DataFrame."""
-    records = []
-    for filepath in sorted(players_dir.glob("*.json")):
-        with open(filepath, "r", encoding="utf-8") as f:
-            records.append(json.load(f))
-    if not records:
-        raise ValueError(f"Aucun contexte joueur trouvé dans {players_dir}")
-    df = pd.DataFrame(records)
-    logger.info(f"Chargé {len(df)} contextes joueurs ({df['puuid'].nunique()} joueurs uniques)")
-    return df
+    """Charge tous les contextes joueurs en DataFrame.
+
+    Délègue à context_io : fusionne les parts parquet
+    (data/raw/players_parquet/, écrites par enrich_players --output-format
+    parquet) et les fichiers JSON historiques (data/raw/players/), avec
+    dédoublonnage sur (match_id, puuid).
+    """
+    return _load_contexts(players_dir)
 
 
 def encode_rank(tier: Optional[str], division: Optional[str], lp: Optional[int]) -> dict:
@@ -45,7 +49,8 @@ def encode_rank(tier: Optional[str], division: Optional[str], lp: Optional[int])
     Combine tier + division + LP en un score continu pour capturer la
     progression intra-tier (ex: Gold I 90 LP > Gold II 10 LP).
     """
-    if not tier:
+    # Gère les cas None, NaN (float), et chaînes vides
+    if tier is None or not isinstance(tier, str) or not tier:
         return {
             "rank_score": None,
             "rank_tier_numeric": None,
@@ -53,8 +58,8 @@ def encode_rank(tier: Optional[str], division: Optional[str], lp: Optional[int])
             "is_unranked": 1,
         }
     tier_n = TIER_NUMERIC.get(tier.upper(), -1)
-    div_n = DIVISION_NUMERIC.get((division or "I").upper(), 3)
-    lp_val = lp or 0
+    div_n = DIVISION_NUMERIC.get((division or "I").upper() if isinstance(division, str) else "I", 3)
+    lp_val = int(lp) if lp is not None and not pd.isna(lp) else 0
     # Score continu : chaque tier vaut 400 points (4 divisions x 100 LP)
     rank_score = tier_n * 400 + div_n * 100 + lp_val
     return {
