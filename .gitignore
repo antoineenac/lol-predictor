@@ -25,6 +25,7 @@ ENV/
 data/raw/
 data/processed/
 data/external/
+data/text/
 *.parquet
 *.csv
 *.json
