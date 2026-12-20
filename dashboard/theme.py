@@ -47,15 +47,28 @@ def apply_theme() -> None:
         [data-testid="stHeader"] {{
             background: transparent;
         }}
-        /* Sidebar sombre pour contraster avec le contenu clair */
+        /* Sidebar sombre : texte forcé en blanc. Les styles emotion de
+           Streamlit sont plus spécifiques que les sélecteurs simples,
+           d'où des sélecteurs renforcés + !important. */
         [data-testid="stSidebar"] {{
             background: {DARK};
         }}
-        [data-testid="stSidebar"] * {{
-            color: {WHITE};
+        [data-testid="stSidebar"] [data-testid="stSidebarNav"] a,
+        [data-testid="stSidebar"] [data-testid="stSidebarNav"] a span,
+        [data-testid="stSidebar"] [data-testid="stSidebarNav"] a p,
+        [data-testid="stSidebar"] [data-testid="stSidebarNav"] label,
+        [data-testid="stSidebar"] p,
+        [data-testid="stSidebar"] li,
+        [data-testid="stSidebar"] span {{
+            color: {WHITE} !important;
+        }}
+        /* Item de navigation actif : surbrillance orange Mistral */
+        [data-testid="stSidebar"] [data-testid="stSidebarNav"] a[aria-current="page"] {{
+            background: rgba(250, 80, 15, 0.28) !important;
+            border-radius: 8px;
         }}
         [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] a {{
-            color: {YELLOW};
+            color: {YELLOW} !important;
         }}
         /* Titres bien contrastés (sélecteurs renforcés pour gagner sur les
            styles emotion de Streamlit) */
