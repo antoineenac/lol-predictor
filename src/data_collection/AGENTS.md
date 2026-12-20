@@ -20,6 +20,10 @@
   `EnrichmentStore`) remplace l'ancien `enrichment_cache.json` monolithique.
   Ne pas réintroduire de cache réécrit en entier à chaque batch. L'ancien
   fichier JSON est migré automatiquement au premier run puis supprimable.
+- **Enrichissement orienté complétude** : `enrich_players` fetch les joueurs
+  **groupés par match** (matchs récents d'abord) et génère les contextes
+  **au fil de l'eau** dès qu'un match a ses 10 joueurs enrichis. Ne pas
+  revenir à un fetch en ordre quelconque + génération en fin de run.
 - **Dédup summoners persistante** : `processed_summoner_puuids` dans
   `checkpoint_fast.json` empêche de requêter deux fois le même PUUID, même
   entre deux runs. Ne pas le retirer.
