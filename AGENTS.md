@@ -45,11 +45,19 @@ Phase 4 (GPU uniquement) : voir `docs/jev_guide.md` pour zero-shot, finetune,
 - Métriques partagées dans `src/evaluation/metrics.py` pour comparer
   XGBoost et JEV à armes égales.
 - Split temporel (pas aléatoire) pour train/test.
+- **Lancement de scripts (règle obligatoire)** : tout script long lancé —
+  par un agent ou manuellement — DOIT passer par le registre de jobs
+  (`track_job` ou flag `--launched-by`) pour apparaître dans la page
+  « Scripts » du dashboard. Voir section dédiée plus bas.
 
-## Registre de jobs (vue d'ensemble des scripts)
+## Registre de jobs (vue d'ensemble des scripts) — OBLIGATOIRE
 
-Tout script long DOIT se déclarer dans `runs/` (gitignoré) pour apparaître
-dans la page « Scripts » du dashboard (`streamlit run dashboard/app.py`) :
+**Règle : tout lancement de script long passe par ce registre**, que ce soit
+un agent, une session ou un lancement manuel. Un script non déclaré est
+invisible pour le pilotage du projet (page « Scripts » du dashboard,
+`streamlit run dashboard/app.py`).
+
+Tout script long DOIT se déclarer dans `runs/` (gitignoré) :
 
 ```python
 from src.utils.job_registry import track_job

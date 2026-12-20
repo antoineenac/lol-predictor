@@ -37,6 +37,9 @@ baseline XGBoost. Repo public : `github.com/antoineenac/lol-predictor`.
 
 ## Décisions de conception déjà prises (ne pas re-discuter)
 
+- **Lancement de scripts** : registre de jobs **obligatoire**
+  (`src/utils/job_registry.py`, `track_job` ou `--launched-by`) — tout script
+  long se déclare dans `runs/` pour la page « Scripts » du dashboard.
 - **Modèle** : Qwen2.5-3B-Instruct en **QLoRA 4-bit** (upgrade 7B possible).
 - **Entrée JEV** : **option B** = prompt texte + bloc JSON de features
   structurées (différentielles + matchups). Flag `include_structured` pour A/B tester.
