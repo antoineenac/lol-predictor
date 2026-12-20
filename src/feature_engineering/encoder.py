@@ -29,13 +29,31 @@ ROLES_FR = {
 }
 
 TIERS_FR = {
-    "IRON": "Fer", "BRONZE": "Bronze", "SILVER": "Argent", "GOLD": "Or",
-    "PLATINUM": "Platine", "EMERALD": "Émeraude", "DIAMOND": "Diamant",
-    "MASTER": "Master", "GRANDMASTER": "GrandMaster", "CHALLENGER": "Challenger",
+    "IRON": "Fer",
+    "BRONZE": "Bronze",
+    "SILVER": "Argent",
+    "GOLD": "Or",
+    "PLATINUM": "Platine",
+    "EMERALD": "Émeraude",
+    "DIAMOND": "Diamant",
+    "MASTER": "Master",
+    "GRANDMASTER": "GrandMaster",
+    "CHALLENGER": "Challenger",
 }
 
 # Pour décoder un rank_score en label lisible (inverse de encode_rank)
-TIERS_BY_INDEX = ["Fer", "Bronze", "Argent", "Or", "Platine", "Émeraude", "Diamant", "Master", "GrandMaster", "Challenger"]
+TIERS_BY_INDEX = [
+    "Fer",
+    "Bronze",
+    "Argent",
+    "Or",
+    "Platine",
+    "Émeraude",
+    "Diamant",
+    "Master",
+    "GrandMaster",
+    "Challenger",
+]
 DIVISIONS_BY_INDEX = ["IV", "III", "II", "I"]
 
 
@@ -83,6 +101,7 @@ def _format_player_line(
 # est préférable à du texte pour les valeurs exactes.
 STRUCTURED_FEATURE_KEYS = [
     "diff_rank_score_mean",
+    "diff_elo_rating_mean",
     "diff_mastery_level_mean",
     "diff_hist_winrate_mean",
     "diff_hist_avg_kda_mean",
@@ -228,8 +247,10 @@ def export_jev_dataset(
             if include_features:
                 # Ajoute un bloc de features numériques structurées
                 numeric_features = {
-                    k: v for k, v in row.items()
-                    if isinstance(v, (int, float)) and not k.endswith("_name")
+                    k: v
+                    for k, v in row.items()
+                    if isinstance(v, (int, float))
+                    and not k.endswith("_name")
                     and k not in ("match_id", "blue_win", "game_creation_timestamp")
                 }
                 example["numeric_features"] = numeric_features

@@ -11,13 +11,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.feature_engineering.player_features import encode_rank, compute_historical_features
-from src.feature_engineering.encoder import decode_rank_score, format_match_prompt, format_training_example
+from src.feature_engineering.encoder import (
+    decode_rank_score,
+    format_match_prompt,
+    format_training_example,
+)
 from src.feature_engineering.pipeline import aggregate_team_features
-
 
 # ---------------------------------------------------------------------------
 # Encodage du rang
 # ---------------------------------------------------------------------------
+
 
 class TestRankEncoding:
     def test_encode_rank_gold(self):
@@ -52,6 +56,7 @@ class TestRankEncoding:
 # ---------------------------------------------------------------------------
 # Leakage temporel — le point critique
 # ---------------------------------------------------------------------------
+
 
 def _make_context(puuid: str, match_id: str, ts: int, win: bool, kills: int = 5) -> dict:
     return {
@@ -93,11 +98,13 @@ class TestNoLeakage:
 
     def test_history_excludes_current_match(self):
         """Les features du match M ne doivent pas inclure le résultat de M."""
-        contexts = pd.DataFrame([
-            _make_context("p1", "m1", ts=1000, win=True, kills=10),
-            _make_context("p1", "m2", ts=2000, win=False, kills=0),
-            _make_context("p1", "m3", ts=3000, win=True, kills=5),
-        ])
+        contexts = pd.DataFrame(
+            [
+                _make_context("p1", "m1", ts=1000, win=True, kills=10),
+                _make_context("p1", "m2", ts=2000, win=False, kills=0),
+                _make_context("p1", "m3", ts=3000, win=True, kills=5),
+            ]
+        )
         feats = compute_historical_features(contexts)
 
         # Pour m2, l'historique = {m1} uniquement : winrate = 1.0 (m1 gagné)
@@ -112,10 +119,9 @@ class TestNoLeakage:
 
     def test_history_window_respected(self):
         """La fenêtre glissante ne doit pas dépasser `window` matchs."""
-        contexts = pd.DataFrame([
-            _make_context("p1", f"m{i}", ts=1000 * i, win=True)
-            for i in range(1, 16)  # 15 matchs
-        ])
+        contexts = pd.DataFrame(
+            [_make_context("p1", f"m{i}", ts=1000 * i, win=True) for i in range(1, 16)]  # 15 matchs
+        )
         feats = compute_historical_features(contexts, window=10)
         last = feats[feats["match_id"] == "m15"].iloc[0]
         assert last["history_count"] == 10  # Pas 14
@@ -125,32 +131,37 @@ class TestNoLeakage:
 # Agrégation équipe — non-régression du bug d'écrasement blue/red
 # ---------------------------------------------------------------------------
 
+
 class TestTeamAggregation:
     def _make_player_feats(self) -> pd.DataFrame:
         rows = []
         for team_id, base_score in ((100, 1000), (200, 2000)):
             for i, role in enumerate(["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]):
-                rows.append({
-                    "puuid": f"p{team_id}_{i}",
-                    "match_id": "m1",
-                    "team_id": team_id,
-                    "team_position": role,
-                    "champion_id": 266 + i,
-                    "rank_score": base_score + i * 10,
-                    "rank_tier_numeric": 3,
-                    "rank_lp": 50,
-                    "is_unranked": 0,
-                    "mastery_level": 5,
-                    "mastery_points_log": 10.0,
-                    "has_history": 1,
-                    "history_count": 5,
-                    "hist_winrate": 0.5,
-                    "hist_avg_kda": 2.5,
-                    "hist_avg_cs": 200.0,
-                    "hist_champion_games": 3,
-                    "hist_champion_winrate": 0.6,
-                    "hist_role_games": 10,
-                })
+                rows.append(
+                    {
+                        "puuid": f"p{team_id}_{i}",
+                        "match_id": "m1",
+                        "team_id": team_id,
+                        "team_position": role,
+                        "champion_id": 266 + i,
+                        "rank_score": base_score + i * 10,
+                        "rank_tier_numeric": 3,
+                        "rank_lp": 50,
+                        "is_unranked": 0,
+                        "elo_rating": 1500.0 + (base_score - 1000) / 10 + i * 5,
+                        "elo_games": 10 + i,
+                        "mastery_level": 5,
+                        "mastery_points_log": 10.0,
+                        "has_history": 1,
+                        "history_count": 5,
+                        "hist_winrate": 0.5,
+                        "hist_avg_kda": 2.5,
+                        "hist_avg_cs": 200.0,
+                        "hist_champion_games": 3,
+                        "hist_champion_winrate": 0.6,
+                        "hist_role_games": 10,
+                    }
+                )
         return pd.DataFrame(rows)
 
     def test_one_row_per_match(self):
@@ -187,6 +198,7 @@ class TestTeamAggregation:
 # ---------------------------------------------------------------------------
 # Encoder JEV
 # ---------------------------------------------------------------------------
+
 
 class TestJEVEncoder:
     def _sample_match(self) -> dict:

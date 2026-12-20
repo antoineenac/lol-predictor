@@ -133,17 +133,32 @@ def test_collector_loads_checkpoint_into_sets(isolated_dirs):
 # ---------------------------------------------------------------------------
 
 
-def test_fetch_match_ids_passes_queue_filter(isolated_dirs):
-    """Avec queue_ids défini, une requête API par file est émise."""
+def test_fetch_match_ids_passes_queue_filter_single_queue(isolated_dirs):
+    """Mono-file : le filtre est passé côté API (1 requête filtrée)."""
     client = FakeClient()
-    collector = FastCollector(client=client, platform=Platform.EUW1, queue_ids={420, 440})
+    collector = FastCollector(client=client, platform=Platform.EUW1, queue_ids={420})
 
     ids = asyncio.run(collector._fetch_match_ids(["p1", "p2"]))
 
-    queues_used = sorted(c["queue"] for c in client.ids_calls)
-    assert queues_used == [420, 440]
-    # IDs fusionnés et dédoublonnés
-    assert sorted(ids) == ["match-p1-q420", "match-p1-q440", "match-p2-q420", "match-p2-q440"]
+    assert len(client.ids_calls) == 1
+    assert client.ids_calls[0]["queue"] == 420
+    assert sorted(ids) == ["match-p1-q420", "match-p2-q420"]
+
+
+def test_fetch_match_ids_multi_queue_uses_unfiltered_call(isolated_dirs):
+    """Files multiples : une requête non filtrée (comportement historique).
+
+    L'API n'accepte qu'un seul paramètre queue ; fan-out par file coûterait
+    plus de quota que le filtrage client économisé.
+    """
+    client = FakeClient()
+    collector = FastCollector(client=client, platform=Platform.EUW1, queue_ids={420, 440})
+
+    ids = asyncio.run(collector._fetch_match_ids(["p1"]))
+
+    assert len(client.ids_calls) == 1
+    assert client.ids_calls[0]["queue"] is None
+    assert ids == ["match-p1"]
 
 
 def test_fetch_match_ids_no_filter_when_queue_ids_none(isolated_dirs):

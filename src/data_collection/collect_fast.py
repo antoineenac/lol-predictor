@@ -11,7 +11,8 @@ Optimisations (branche optims-collecte) :
 - Dédup persistante des summoners déjà requêtés (processed_summoner_puuids) :
   un PUUID n'est jamais requêté deux fois, même entre deux runs
 - File BFS bornée (--max-queue-size) contre l'explosion récursive
-- Filtre de queue passé côté API (évite de télécharger des matchs hors cible)
+- Filtre de queue passé côté API en mono-file (évite de télécharger des
+  matchs hors cible)
 - Checkpoint compact, atomique et temporisé (--checkpoint-interval)
 
 Stratégie :
@@ -225,30 +226,33 @@ class FastCollector:
         return (collected, candidate_puuids)
 
     async def _fetch_match_ids(self, batch: list[str]) -> list[str]:
-        """Récupère les IDs de matchs du batch, avec filtre de queue côté API.
+        """Récupère les IDs de matchs du batch.
 
-        Si queue_ids est défini, une requête par file visée (l'API n'accepte
-        qu'un seul paramètre queue) puis fusion — évite de télécharger des
-        matchs hors cible qui seraient jetés après coup.
+        - File unique (ex: --queues 420) : filtre passé côté API — évite de
+          télécharger des matchs hors cible qui seraient jetés après coup.
+        - Aucune file ou files multiples : une requête non filtrée par
+          summoner (comportement historique). L'API n'accepte qu'un seul
+          paramètre `queue` ; multiplier les appels pour plusieurs files
+          coûterait plus de quota que le filtrage client-side économisé.
         """
-        all_match_ids: list[str] = []
-        queue_filters: list[Optional[int]] = (
-            [None] if self.queue_ids is None else sorted(self.queue_ids)
+        queue_filter: Optional[int] = None
+        if self.queue_ids is not None and len(self.queue_ids) == 1:
+            queue_filter = next(iter(self.queue_ids))
+
+        results = await self.client.get_match_ids_batch(
+            batch,
+            self.platform,
+            count=self.matches_per_summoner,
+            queue=queue_filter,
         )
-        for queue_filter in queue_filters:
-            results = await self.client.get_match_ids_batch(
-                batch,
-                self.platform,
-                count=self.matches_per_summoner,
-                queue=queue_filter,
-            )
-            for puuid, ids in results.items():
-                if ids is None:
-                    # Erreur transitoire : on ne marque PAS le summoner comme
-                    # traité pour pouvoir le retenter au prochain run
-                    self.state["processed_summoner_puuids"].discard(puuid)
-                    continue
-                all_match_ids.extend(ids)
+        all_match_ids: list[str] = []
+        for puuid, ids in results.items():
+            if ids is None:
+                # Erreur transitoire : on ne marque PAS le summoner comme
+                # traité pour pouvoir le retenter au prochain run
+                self.state["processed_summoner_puuids"].discard(puuid)
+                continue
+            all_match_ids.extend(ids)
         return list(dict.fromkeys(all_match_ids))  # dédoublonne
 
     async def run(self, seed_puuids: list[str], max_matches: int) -> None:
