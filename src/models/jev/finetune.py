@@ -55,17 +55,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
 
 def load_model_qlora(model_name: str, lora_config: dict, device: str = "cuda"):
-    """Charge le modèle de base en 4-bit + adaptateurs LoRA."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    """Charge le modèle de base en float16 + adaptateurs LoRA.
 
-    logger.info(f"Chargement de {model_name} en 4-bit (QLoRA)...")
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-        bnb_4bit_use_double_quant=True,
-    )
+    Note: QLoRA (4-bit) n'est pas supporté sur Windows (bitsandbytes/triton).
+    On utilise LoRA standard en float16 — pour un 3B ça tient dans ~6.5 Go VRAM.
+    """
+    import os
+    # Disable HF kernels hub (requires triton, unavailable on Windows)
+    os.environ.setdefault("HF_HUB_DISABLE_KERNELS", "1")
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import LoraConfig, get_peft_model
+
+    logger.info(f"Chargement de {model_name} en float16 + LoRA...")
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
@@ -73,13 +75,14 @@ def load_model_qlora(model_name: str, lora_config: dict, device: str = "cuda"):
     # Padding à GAUCHE pour que logits[:, -1] soit le dernier vrai token
     tokenizer.padding_side = "left"
 
+    # Load in float16 without device_map to avoid HF kernels hub (triton on Windows)
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
-        quantization_config=bnb_config,
-        device_map=device,
+        torch_dtype=torch.float16,
+        device_map=None,
         trust_remote_code=False,
     )
-    model = prepare_model_for_kbit_training(model)
+    model = model.to(device)
 
     peft_config = LoraConfig(
         r=lora_config.get("r", 16),
@@ -101,11 +104,22 @@ def validate(model, tokenizer, dataset, option_token_ids, device, batch_size=8, 
     """Évalue le modèle sur le dataset de validation. Retourne (log_loss, accuracy)."""
     from .evaluate import predict_decision_probs
 
-    prompts = [dataset.examples[i]["input"] for i in range(len(dataset))]
-    labels = np.array([
-        1 if dataset.examples[i].get("winner", "blue") == "blue" else 0
-        for i in range(len(dataset))
-    ])
+    # Handle both JevDataset and Subset (from torch.utils.data)
+    from torch.utils.data import Subset
+    if isinstance(dataset, Subset):
+        base = dataset.dataset
+        indices = dataset.indices
+        prompts = [base.examples[i]["input"] for i in indices]
+        labels = np.array([
+            1 if base.examples[i].get("winner", "blue") == "blue" else 0
+            for i in indices
+        ])
+    else:
+        prompts = [dataset.examples[i]["input"] for i in range(len(dataset))]
+        labels = np.array([
+            1 if dataset.examples[i].get("winner", "blue") == "blue" else 0
+            for i in range(len(dataset))
+        ])
     if max_batches and len(prompts) > max_batches * batch_size:
         prompts = prompts[:max_batches * batch_size]
         labels = labels[:max_batches * batch_size]
@@ -117,6 +131,81 @@ def validate(model, tokenizer, dataset, option_token_ids, device, batch_size=8, 
     y_proba = np.clip(probs[:, 0], 1e-7, 1 - 1e-7)
     report = evaluate_predictions(labels, y_proba, model_name="validation")
     return report.log_loss, report.accuracy
+
+
+def save_checkpoint(
+    output_dir: Path,
+    model,
+    tokenizer,
+    optimizer,
+    scheduler,
+    epoch: int,
+    global_step: int,
+    best_val_loss: float,
+    history: list,
+    model_name: str,
+    lora_config: dict,
+) -> None:
+    """Sauvegarde un checkpoint complet pour reprise d'entraînement."""
+    ckpt_dir = output_dir / "checkpoint"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # Adapter weights
+    model.save_pretrained(ckpt_dir / "adapter")
+    tokenizer.save_pretrained(ckpt_dir / "adapter")
+
+    # Training state
+    state = {
+        "epoch": epoch,
+        "global_step": global_step,
+        "best_val_loss": best_val_loss,
+        "history": history,
+        "model_name": model_name,
+        "lora_config": lora_config,
+        "optimizer_state": optimizer.state_dict(),
+        "scheduler_state": scheduler.state_dict(),
+        "rng_state": torch.get_rng_state(),
+        "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    }
+    torch.save(state, ckpt_dir / "training_state.pt")
+    logger.info(f"Checkpoint sauvegardé : epoch={epoch}, step={global_step}")
+
+
+def load_checkpoint(
+    output_dir: Path,
+    model,
+    optimizer,
+    scheduler,
+    device: str,
+) -> dict | None:
+    """Charge un checkpoint pour reprise. Retourne l'état ou None si absent."""
+    ckpt_dir = output_dir / "checkpoint"
+    state_path = ckpt_dir / "training_state.pt"
+    adapter_path = ckpt_dir / "adapter"
+
+    if not state_path.exists() or not adapter_path.exists():
+        return None
+
+    # Load adapter weights into the model
+    from peft import PeftModel
+    model = PeftModel.from_pretrained(model, adapter_path, is_trainable=True)
+    model = model.to(device)
+
+    # Load training state
+    state = torch.load(state_path, map_location=device, weights_only=False)
+    optimizer.load_state_dict(state["optimizer_state"])
+    scheduler.load_state_dict(state["scheduler_state"])
+
+    if state.get("rng_state") is not None:
+        torch.set_rng_state(state["rng_state"])
+    if state.get("cuda_rng_state") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda_rng_state"])
+
+    logger.info(
+        f"Checkpoint chargé : epoch={state['epoch']}, step={state['global_step']}, "
+        f"best_val_loss={state['best_val_loss']:.4f}"
+    )
+    return state
 
 
 def finetune(
@@ -134,8 +223,10 @@ def finetune(
     lora_config: dict | None = None,
     device: str = "cuda",
     max_steps: int | None = None,
+    resume: bool = False,
+    checkpoint_every: int = 500,
 ) -> dict:
-    """Boucle de fine-tuning JEV complète."""
+    """Boucle de fine-tuning JEV complète avec support reprise sur checkpoint."""
     lora_config = lora_config or {}
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -167,36 +258,62 @@ def finetune(
         total_steps = min(total_steps, max_steps)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
 
+    # Resume from checkpoint if requested
+    start_epoch = 0
+    global_step = 0
+    best_val_loss = float("inf")
+    history = []
+
+    if resume:
+        state = load_checkpoint(output_dir, model, optimizer, scheduler, device)
+        if state is not None:
+            start_epoch = state["epoch"]
+            global_step = state["global_step"]
+            best_val_loss = state["best_val_loss"]
+            history = state["history"]
+            # Fast-forward scheduler to the right step
+            for _ in range(global_step):
+                scheduler.step()
+            logger.info(f"Reprise depuis epoch {start_epoch}, step {global_step}")
+        else:
+            logger.info("Aucun checkpoint trouvé, démarrage from scratch")
+
     logger.info(
         f"Entraînement : {epochs} epochs, batch={batch_size}x{gradient_accumulation}, "
         f"lr={learning_rate}, kl_weight={kl_weight}, steps≈{total_steps}"
+        + (f" (reprise epoch {start_epoch})" if resume and start_epoch > 0 else "")
     )
 
-    history = []
-    global_step = 0
-    best_val_loss = float("inf")
-
-    for epoch in range(epochs):
+    for epoch in range(start_epoch, epochs):
         model.train()
         epoch_loss = 0.0
         optimizer.zero_grad()
 
         for step, batch in enumerate(train_loader):
+            # Skip steps already done in a previous run (within the same epoch)
+            steps_in_epoch = math.ceil(len(train_loader) / gradient_accumulation)
+            current_epoch_step = global_step - epoch * steps_in_epoch
+            if resume and epoch == start_epoch and step < current_epoch_step * gradient_accumulation:
+                continue
+
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
             targets = batch["targets"].to(device)
 
             # Logits de référence (modèle de base) pour la KL : on désactive
-            # temporairement les adaptateurs LoRA sur le MÊME modèle quantifié.
+            # temporairement les adaptateurs LoRA sur le MÊME modèle.
             reference_log_probs = None
             if kl_weight > 0:
                 with torch.no_grad():
-                    with model.disable_adapter_layers():
+                    model.disable_adapter_layers()
+                    try:
                         ref_outputs = model(input_ids=input_ids, attention_mask=attention_mask)
                         from .jev_loss import option_log_probs
                         reference_log_probs = option_log_probs(
                             ref_outputs.logits[:, -1, :], option_token_ids
                         )
+                    finally:
+                        model.enable_adapter_layers()
 
             outputs = model(input_ids=input_ids, attention_mask=attention_mask)
             next_token_logits = outputs.logits[:, -1, :]
@@ -228,6 +345,14 @@ def finetune(
                         + f") lr={scheduler.get_last_lr()[0]:.2e}"
                     )
 
+                # Periodic checkpoint
+                if checkpoint_every > 0 and global_step % checkpoint_every == 0:
+                    save_checkpoint(
+                        output_dir, model, tokenizer, optimizer, scheduler,
+                        epoch, global_step, best_val_loss, history,
+                        model_name, lora_config,
+                    )
+
                 if max_steps and global_step >= max_steps:
                     break
 
@@ -251,6 +376,13 @@ def finetune(
             model.save_pretrained(output_dir / "best_adapter")
             tokenizer.save_pretrained(output_dir / "best_adapter")
             logger.info(f"  → Meilleur modèle sauvegardé (val_logloss={val_loss:.4f})")
+
+        # Checkpoint at end of each epoch
+        save_checkpoint(
+            output_dir, model, tokenizer, optimizer, scheduler,
+            epoch + 1, global_step, best_val_loss, history,
+            model_name, lora_config,
+        )
 
         if max_steps and global_step >= max_steps:
             break
@@ -296,6 +428,8 @@ def main() -> None:
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--max-steps", type=int, default=None, help="Limiter les steps (test rapide)")
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--resume", action="store_true", help="Reprendre depuis le dernier checkpoint")
+    parser.add_argument("--checkpoint-every", type=int, default=500, help="Steps entre chaque checkpoint (0 = désactivé)")
     args = parser.parse_args()
 
     finetune(
@@ -313,6 +447,8 @@ def main() -> None:
         lora_config={"r": args.lora_r, "lora_alpha": args.lora_alpha},
         device=args.device,
         max_steps=args.max_steps,
+        resume=args.resume,
+        checkpoint_every=args.checkpoint_every,
     )
 
 

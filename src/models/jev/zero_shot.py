@@ -46,16 +46,22 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="cuda")
     args = parser.parse_args()
 
+    import os
+    # Disable HF kernels hub (requires triton, unavailable on Windows)
+    os.environ.setdefault("HF_HUB_DISABLE_KERNELS", "1")
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     logger.info(f"Chargement du modèle de base {args.model}...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
+    # Load on CPU first, then move to device (avoids kernels hub / triton on Windows)
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
         torch_dtype=torch.float16 if args.device == "cuda" else torch.float32,
-        device_map=args.device,
+        device_map=None,
     )
+    model = model.to(args.device)
 
     evaluate_jev_model(
         model,
