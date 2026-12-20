@@ -68,8 +68,10 @@ LEGACY_CACHE_FILE = DATA_RAW_DIR / "enrichment_cache.json"
 
 # Taille du cache LRU des masteries pendant la génération (borné en RAM)
 MASTERY_LRU_MAXSIZE = 2048
-# Nombre de contextes bufférisés avant écriture d'une part parquet (~1000 matchs)
-PARQUET_FLUSH_CONTEXTS = 10000
+# Nombre de contextes bufférisés avant écriture d'une part parquet (~100 matchs)
+PARQUET_FLUSH_CONTEXTS = 1000
+# Intervalle max entre deux flushs parquet (secondes) — durable même à débit lent
+PARQUET_FLUSH_INTERVAL = 120.0
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +244,7 @@ class ContextWriter:
         self._buffer: list[dict] = []
         self._run_id = int(time.time())
         self._part_idx = 0
+        self._last_flush = time.monotonic()
         self._existing_pairs: set[tuple[str, str]] = set()
         if output_format == "parquet":
             PLAYERS_PARQUET_DIR.mkdir(parents=True, exist_ok=True)
@@ -260,7 +263,9 @@ class ContextWriter:
                 return
             self._buffer.append(context.model_dump())
             self.generated += 1
-            if len(self._buffer) >= PARQUET_FLUSH_CONTEXTS:
+            if len(self._buffer) >= PARQUET_FLUSH_CONTEXTS or (
+                time.monotonic() - self._last_flush >= PARQUET_FLUSH_INTERVAL
+            ):
                 self._flush()
         else:
             filepath = PLAYERS_DIR / f"{context.match_id}_{context.puuid}.json"
@@ -282,6 +287,7 @@ class ContextWriter:
         logger.info(f"  Part écrite : {filepath.name} ({len(df)} lignes)")
         self._part_idx += 1
         self._buffer = []
+        self._last_flush = time.monotonic()
 
     def close(self) -> None:
         """Flush final du buffer parquet."""
