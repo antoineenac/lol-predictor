@@ -1,0 +1,14 @@
+# Thème Streamlit du dashboard — charte Mistral (claire, texte foncé lisible).
+# Ce fichier projet prime sur la config utilisateur (~/.streamlit/config.toml)
+# et évite que le thème sombre du système rende le texte illisible sur le fond beige.
+
+[theme]
+base = "light"
+primaryColor = "#FA500F"
+backgroundColor = "#FFF9F5"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1A1A1A"
+font = "sans serif"
+
+[server]
+headless = true
