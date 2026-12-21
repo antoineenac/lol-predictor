@@ -266,8 +266,14 @@ class AsyncRiotAPIClient:
                             )
                             if attempt < self.max_retries:
                                 sleep_time = max(retry_after, self.base_delay * (2**attempt))
+                                app_count = response.headers.get("X-App-Rate-Limit-Count", "?")
+                                method_count = response.headers.get(
+                                    "X-Method-Rate-Limit-Count", "?"
+                                )
                                 logger.warning(
-                                    f"429 reçu, retry {attempt + 1}/{self.max_retries} dans {sleep_time:.1f}s"
+                                    f"429 sur {url} (app_count={app_count}, "
+                                    f"method_count={method_count}), retry "
+                                    f"{attempt + 1}/{self.max_retries} dans {sleep_time:.1f}s"
                                 )
                                 await asyncio.sleep(sleep_time)
                                 continue
