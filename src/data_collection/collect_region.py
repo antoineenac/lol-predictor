@@ -1,0 +1,617 @@
+"""Collecte multi-région from zero — passe ATOMIQUE match + contexte joueur.
+
+Conçu pour exploiter l'indépendance des buckets de rate limit Riot par région
+(vérifié empiriquement : les compteurs ``X-App-Rate-Limit-Count`` évoluent
+indépendamment par plateforme). Chaque région tourne dans sa propre tâche
+asyncio avec :
+
+- son propre client (routing plateforme dédié) ;
+- son propre budget de requêtes à fenêtre glissante, calibré SOUS la limite
+  app de la clé (100 req/2 min en clé dev) pour éviter le churn de 429 —
+  le limiter du client borne le débit instantané (20 req/s), ce budget borne
+  le débit SOUTENU ;
+- son propre checkpoint (reprise sur incident) ;
+- des seeds tirés de la ladder League-V4 (aucun joueur connu requis).
+
+Contrairement à la chaîne collect_fast → enrich_players, collecte et
+enrichissement sont FUSIONNÉS : chaque match est sauvegardé puis immédiatement
+enrichi (rangs + masteries de ses 10 joueurs, cachés dans le store SQLite) et
+ses contextes sont générés dans la foulée. Un match est donc complet (JSON brut
++ 10 contextes parquet) dès sa première passe — plus d'attente entre phases.
+Pas de filtre de rang : tous les matchs de la file cible sont retenus.
+
+Usage:
+    python -m src.data_collection.collect_region --platform NA1 --max-matches 2000
+    python scripts/launch_multi_region_collection.py --platforms all
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+from dotenv import load_dotenv
+
+try:
+    from .enrich_players import ContextWriter, build_context
+    from .enrichment_store import EnrichmentStore
+    from .riot_client import Platform, RiotAPIError
+    from .riot_client_async import AsyncRiotAPIClient
+    from .schemas import LeagueEntryDTO
+except ImportError:
+    from enrich_players import ContextWriter, build_context
+    from enrichment_store import EnrichmentStore
+    from riot_client import Platform, RiotAPIError
+    from riot_client_async import AsyncRiotAPIClient
+    from schemas import LeagueEntryDTO
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
+MATCHES_DIR = DATA_RAW_DIR / "matches"
+STORE_DB_FILE = DATA_RAW_DIR / "enrichment.db"
+
+
+# ---------------------------------------------------------------------------
+# Budget de requêtes à fenêtre glissante (calibration débit soutenu)
+# ---------------------------------------------------------------------------
+
+
+class SlidingWindowBudget:
+    """Budget de requêtes à fenêtre glissante pour calibrer le débit soutenu.
+
+    Le limiter du client borne le débit instantané (20 req/s) ; ce budget borne
+    le débit SOUTENU (ex. 90 req / 120 s) pour rester sous la fenêtre longue
+    des headers Riot (100:120) et éviter les rafales de 429. Chaque région a
+    le sien : les buckets Riot étant indépendants par région, les budgets se
+    cumulent en parallèle.
+    """
+
+    def __init__(self, max_requests: int, window_seconds: float) -> None:
+        if max_requests <= 0 or window_seconds <= 0:
+            raise ValueError("max_requests et window_seconds doivent être > 0")
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._timestamps: list[float] = []
+        self._lock = asyncio.Lock()
+
+    async def acquire(self, n: int = 1) -> None:
+        """Réserve n requêtes dans la fenêtre, en attendant si nécessaire."""
+        if n < 1:
+            return
+        if n > self.max_requests:
+            raise ValueError(f"n={n} dépasse le budget max={self.max_requests}")
+        async with self._lock:
+            while True:
+                now = time.monotonic()
+                self._timestamps = [
+                    t for t in self._timestamps if now - t < self.window_seconds
+                ]
+                if len(self._timestamps) + n <= self.max_requests:
+                    self._timestamps.extend([now] * n)
+                    return
+                oldest = self._timestamps[0]
+                wait = self.window_seconds - (now - oldest) + 0.05
+                await asyncio.sleep(max(wait, 0.01))
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint par région
+# ---------------------------------------------------------------------------
+
+
+def checkpoint_path_for(platform: Platform, data_raw_dir: Path = DATA_RAW_DIR) -> Path:
+    """Chemin du checkpoint d'une région."""
+    return data_raw_dir / f"checkpoint_region_{platform.value}.json"
+
+
+def load_region_checkpoint(path: Path) -> dict:
+    """Charge le checkpoint d'une région ou en crée un nouveau."""
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, ValueError) as e:
+            logger.warning(f"Checkpoint {path.name} corrompu ({e}), nouveau départ")
+    return {
+        "processed_match_ids": [],
+        "failed_match_ids": [],
+        "summoner_queue": [],
+        "processed_summoner_puuids": [],
+        "pending_context_match_ids": [],
+        "context_done_match_ids": [],
+        "total_matches": 0,
+    }
+
+
+def save_region_checkpoint(path: Path, state: dict) -> None:
+    """Sauvegarde atomique du checkpoint (sets sérialisés en listes triées)."""
+    serializable = {
+        key: (sorted(value) if isinstance(value, set) else value) for key, value in state.items()
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = path.with_suffix(".tmp")
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(serializable, f, separators=(",", ":"))
+    tmp_file.replace(path)
+
+
+# ---------------------------------------------------------------------------
+# Collecteur régional — collecte + enrichissement fusionnés
+# ---------------------------------------------------------------------------
+
+
+class RegionCollector:
+    """Collecte + enrichissement fusionnés pour UNE région (plateforme).
+
+    Pour chaque chunk de matchs : fetch des détails → sauvegarde JSON →
+    fetch des rangs/masteries manquants des participants (cache store) →
+    génération immédiate des contextes. Un match dont un fetch échoue reste
+    en ``pending_context_match_ids`` et sera retenté au run suivant.
+    """
+
+    def __init__(
+        self,
+        client: AsyncRiotAPIClient,
+        platform: Platform,
+        store: EnrichmentStore,
+        writer: ContextWriter,
+        budget: SlidingWindowBudget,
+        queue_ids: Optional[set[int]] = None,
+        matches_per_summoner: int = 20,
+        summoner_batch_size: int = 10,
+        match_batch_size: int = 10,
+        enrich_batch_size: int = 30,
+        max_queue_size: int = 20000,
+        checkpoint_interval: float = 30.0,
+        matches_dir: Path = MATCHES_DIR,
+        checkpoint_path: Optional[Path] = None,
+        progress_callback: Optional[Callable[[str, int], None]] = None,
+    ):
+        self.client = client
+        self.platform = platform
+        self.store = store
+        self.writer = writer
+        self.budget = budget
+        self.queue_ids = queue_ids
+        self.matches_per_summoner = matches_per_summoner
+        self.summoner_batch_size = summoner_batch_size
+        self.match_batch_size = match_batch_size
+        self.enrich_batch_size = enrich_batch_size
+        self.max_queue_size = max_queue_size
+        self.checkpoint_interval = checkpoint_interval
+        self.matches_dir = matches_dir
+        self.checkpoint_path = checkpoint_path or checkpoint_path_for(platform)
+        self.progress_callback = progress_callback
+
+        raw = load_region_checkpoint(self.checkpoint_path)
+        self.state: dict = {
+            "processed_match_ids": set(raw.get("processed_match_ids", [])),
+            "failed_match_ids": set(raw.get("failed_match_ids", [])),
+            "summoner_queue": list(raw.get("summoner_queue", [])),
+            "processed_summoner_puuids": set(raw.get("processed_summoner_puuids", [])),
+            "pending_context_match_ids": list(raw.get("pending_context_match_ids", [])),
+            "context_done_match_ids": set(raw.get("context_done_match_ids", [])),
+            "total_matches": int(raw.get("total_matches", 0)),
+        }
+        # Évite de re-télécharger les matchs déjà présents sur disque (toutes
+        # régions confondues — les match_ids sont préfixés par plateforme).
+        if self.matches_dir.exists():
+            self.state["processed_match_ids"].update(
+                p.stem for p in self.matches_dir.glob("*.json")
+            )
+        self._queued: set[str] = set(self.state["summoner_queue"])
+
+        # Caches lazy bornés aux joueurs touchés par CETTE région
+        self.ranks_map: dict[str, Optional[dict]] = {}
+        self._mastery_known: set[str] = set()
+        self._id_failures: dict[str, int] = {}
+
+        self.stats = {
+            "ranks_fetched": 0,
+            "masteries_fetched": 0,
+            "fetch_failures": 0,
+            "matches_collected": 0,
+            "matches_completed": 0,
+            "matches_incomplete": 0,
+        }
+
+    # ------------------------------------------------------------------
+    # Helpers internes
+    # ------------------------------------------------------------------
+
+    def log(self, message: str) -> None:
+        logger.info(f"[{self.platform.value}] {message}")
+
+    def _queue_filter(self) -> Optional[int]:
+        """Filtre queue passé côté API (mono-file uniquement)."""
+        if self.queue_ids is not None and len(self.queue_ids) == 1:
+            return next(iter(self.queue_ids))
+        return None
+
+    def _has_rank(self, puuid: str) -> bool:
+        if puuid in self.ranks_map:
+            return True
+        found, entry = self.store.get_rank(puuid)
+        if found:
+            self.ranks_map[puuid] = entry
+        return found
+
+    def _has_masteries(self, puuid: str) -> bool:
+        if puuid in self._mastery_known:
+            return True
+        if self.store.has_masteries(puuid):
+            self._mastery_known.add(puuid)
+            return True
+        return False
+
+    def _save_match_raw(self, match_data: dict, match_id: str) -> None:
+        self.matches_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.matches_dir / f"{match_id}.json", "w", encoding="utf-8") as f:
+            json.dump(match_data, f, indent=2)
+
+    def save_checkpoint(self) -> None:
+        save_region_checkpoint(self.checkpoint_path, self.state)
+
+    # ------------------------------------------------------------------
+    # Seeding from zero via la ladder League-V4
+    # ------------------------------------------------------------------
+
+    async def seed_from_ladder(
+        self,
+        tier: str = "DIAMOND",
+        division: str = "I",
+        pages: int = 2,
+        queue_name: str = "RANKED_SOLO_5x5",
+    ) -> list[str]:
+        """Seeds from zero : PUUIDs de la ladder (aucun joueur connu requis)."""
+        puuids: list[str] = []
+        for page in range(1, pages + 1):
+            await self.budget.acquire(1)
+            try:
+                entries = await self.client.get_league_ladder_entries(
+                    queue_name, tier, division, page, self.platform
+                )
+            except RiotAPIError as e:
+                self.log(f"seed ladder page {page} échouée : {e}")
+                break
+            if not entries:
+                break
+            puuids.extend(e["puuid"] for e in entries if e.get("puuid"))
+        self.log(f"{len(puuids)} seeds ladder ({tier} {division}, {pages} pages max)")
+        return puuids
+
+    # ------------------------------------------------------------------
+    # Enrichissement + génération de contextes (cœur atomique)
+    # ------------------------------------------------------------------
+
+    async def complete_contexts(self, matches: dict[str, dict]) -> None:
+        """Enrichit les joueurs des matchs puis génère leurs contextes.
+
+        Rangs et masteries ne sont fetchés que pour les joueurs absents du
+        store (cache inter-runs et inter-régions). Un match dont il manque
+        encore des données reste en pending (retenté au run suivant).
+        """
+        puuids: list[str] = []
+        seen: set[str] = set()
+        for data in matches.values():
+            for p in data["info"].get("participants", []):
+                puuid = p.get("puuid", "")
+                if puuid and puuid not in seen:
+                    seen.add(puuid)
+                    puuids.append(puuid)
+
+        # 1. Rangs manquants
+        needing_ranks = [p for p in puuids if not self._has_rank(p)]
+        for j in range(0, len(needing_ranks), self.enrich_batch_size):
+            sub = needing_ranks[j : j + self.enrich_batch_size]
+            await self.budget.acquire(len(sub))
+            result = await self.client.get_league_entries_batch(sub, self.platform)
+            for puuid, entries in result.items():
+                if entries is None:
+                    self.stats["fetch_failures"] += 1
+                    continue
+                soloq = next(
+                    (e for e in entries if e.get("queueType") == "RANKED_SOLO_5x5"),
+                    None,
+                )
+                self.store.set_rank(puuid, soloq)
+                self.ranks_map[puuid] = soloq
+                self.stats["ranks_fetched"] += 1
+        if needing_ranks:
+            self.store.commit()
+
+        # 2. Masteries manquantes
+        needing_masteries = [p for p in puuids if not self._has_masteries(p)]
+        for j in range(0, len(needing_masteries), self.enrich_batch_size):
+            sub = needing_masteries[j : j + self.enrich_batch_size]
+            await self.budget.acquire(len(sub))
+            result = await self.client.get_champion_masteries_batch(sub, self.platform)
+            for puuid, masteries in result.items():
+                if masteries is None:
+                    self.stats["fetch_failures"] += 1
+                    continue
+                self.store.set_masteries(puuid, masteries)
+                self._mastery_known.add(puuid)
+                self.stats["masteries_fetched"] += 1
+        if needing_masteries:
+            self.store.commit()
+
+        # 3. Génération des contextes pour les matchs complets
+        for match_id, data in matches.items():
+            if match_id in self.state["context_done_match_ids"]:
+                self._mark_context_done(match_id)
+                continue
+            info = data["info"]
+            participants = info.get("participants", [])
+            players = [p.get("puuid", "") for p in participants]
+            if not all(self._has_rank(p) for p in players) or not all(
+                self._has_masteries(p) for p in players
+            ):
+                self.stats["matches_incomplete"] += 1
+                continue  # reste en pending
+            masteries_map = {
+                p: (self.store.get_masteries(p)[1] or {}) for p in players if p
+            }
+            for participant in participants:
+                puuid = participant.get("puuid", "")
+                rank_data = self.ranks_map.get(puuid)
+                rank = LeagueEntryDTO(**rank_data) if rank_data else None
+                mastery_data = masteries_map.get(puuid, {}).get(
+                    str(participant.get("championId", 0))
+                )
+                self.writer.write_context(
+                    build_context(participant, info, match_id, rank, mastery_data)
+                )
+            self._mark_context_done(match_id)
+            self.stats["matches_completed"] += 1
+
+    def _mark_context_done(self, match_id: str) -> None:
+        self.state["context_done_match_ids"].add(match_id)
+        if match_id in self.state["pending_context_match_ids"]:
+            self.state["pending_context_match_ids"].remove(match_id)
+
+    async def retry_pending_contexts(self) -> None:
+        """Retente les contextes des matchs en pending (JSON déjà sauvegardé)."""
+        pending = list(self.state["pending_context_match_ids"])
+        if not pending:
+            return
+        self.log(f"{len(pending)} matchs en attente de contexte — retente")
+        for i in range(0, len(pending), self.match_batch_size):
+            chunk = pending[i : i + self.match_batch_size]
+            matches: dict[str, dict] = {}
+            for match_id in chunk:
+                try:
+                    with open(self.matches_dir / f"{match_id}.json", "r", encoding="utf-8") as f:
+                        matches[match_id] = json.load(f)
+                except Exception as e:
+                    self.log(f"lecture impossible {match_id} : {e}")
+            if matches:
+                await self.complete_contexts(matches)
+        self.save_checkpoint()
+
+    # ------------------------------------------------------------------
+    # Chunk de matchs : fetch → save → enrich → contextes → BFS
+    # ------------------------------------------------------------------
+
+    async def process_match_chunk(self, chunk_ids: list[str]) -> int:
+        """Traite un chunk de matchs de bout en bout (passe atomique).
+
+        Returns:
+            Nombre de matchs collectés (JSON sauvegardé).
+        """
+        await self.budget.acquire(len(chunk_ids))
+        results = await self.client.get_matches_batch(chunk_ids, self.platform)
+
+        matches: dict[str, dict] = {}
+        candidate_puuids: list[str] = []
+        seen_candidates: set[str] = set()
+        collected = 0
+
+        for match_id, data in results.items():
+            if data is None:
+                self.state["failed_match_ids"].add(match_id)
+                continue
+            try:
+                info = data["info"]
+                if self.queue_ids is not None and info.get("queueId", 0) not in self.queue_ids:
+                    # Hors cible : marqué traité pour ne pas le re-tenter
+                    self.state["processed_match_ids"].add(match_id)
+                    continue
+                self._save_match_raw(data, match_id)
+                self.state["processed_match_ids"].add(match_id)
+                self.state["total_matches"] += 1
+                self.state["pending_context_match_ids"].append(match_id)
+                matches[match_id] = data
+                collected += 1
+                self.stats["matches_collected"] += 1
+                for p in info.get("participants", []):
+                    puuid = p.get("puuid", "")
+                    if puuid and puuid not in seen_candidates:
+                        seen_candidates.add(puuid)
+                        candidate_puuids.append(puuid)
+            except Exception as e:
+                self.log(f"erreur traitement {match_id} : {e}")
+                self.state["failed_match_ids"].add(match_id)
+
+        if matches:
+            await self.complete_contexts(matches)
+
+        # Empile les nouveaux participants pour l'exploration BFS (bornée)
+        queue = self.state["summoner_queue"]
+        dropped = 0
+        for puuid in candidate_puuids:
+            if puuid in self._queued or puuid in self.state["processed_summoner_puuids"]:
+                continue
+            if len(queue) >= self.max_queue_size:
+                dropped += 1
+                continue
+            queue.append(puuid)
+            self._queued.add(puuid)
+        if dropped:
+            self.log(f"file pleine ({self.max_queue_size}) : {dropped} PUUIDs non empilés")
+
+        if collected and self.progress_callback:
+            self.progress_callback(self.platform.value, self.state["total_matches"])
+        return collected
+
+    # ------------------------------------------------------------------
+    # Boucle BFS principale
+    # ------------------------------------------------------------------
+
+    async def run(self, seed_puuids: list[str], max_matches: int) -> dict:
+        """Lance la collecte BFS fusionnée (collecte + enrichissement)."""
+        queue = [
+            p
+            for p in dict.fromkeys(seed_puuids + self.state["summoner_queue"])
+            if p not in self.state["processed_summoner_puuids"]
+        ]
+        self._queued = set(queue)
+        self.state["summoner_queue"] = queue
+
+        self.log(
+            f"démarrage : {self.state['total_matches']} matchs déjà collectés, "
+            f"{len(queue)} summoners en file, objectif {max_matches}"
+        )
+
+        # Retente d'abord les contextes en attente d'un run précédent
+        await self.retry_pending_contexts()
+
+        remaining = max_matches - self.state["total_matches"]
+        last_save = time.monotonic()
+        while queue and remaining > 0:
+            batch = queue[: self.summoner_batch_size]
+            del queue[: self.summoner_batch_size]
+            for puuid in batch:
+                self._queued.discard(puuid)
+                self.state["processed_summoner_puuids"].add(puuid)
+            self.state["summoner_queue"] = queue
+
+            # 1. IDs de matchs du batch (filtre queue côté API si mono-file)
+            await self.budget.acquire(len(batch))
+            ids_result = await self.client.get_match_ids_batch(
+                batch,
+                self.platform,
+                count=self.matches_per_summoner,
+                queue=self._queue_filter(),
+            )
+            new_ids: list[str] = []
+            seen_ids: set[str] = set()
+            for puuid, ids in ids_result.items():
+                if ids is None:
+                    # Erreur transitoire : remis en file (3 essais max par run,
+                    # puis re-découvert plus tard via les participants BFS)
+                    self.state["processed_summoner_puuids"].discard(puuid)
+                    self._id_failures[puuid] = self._id_failures.get(puuid, 0) + 1
+                    if (
+                        self._id_failures[puuid] < 3
+                        and len(queue) < self.max_queue_size
+                    ):
+                        queue.append(puuid)
+                        self._queued.add(puuid)
+                    continue
+                for mid in ids:
+                    if (
+                        mid in seen_ids
+                        or mid in self.state["processed_match_ids"]
+                        or mid in self.state["failed_match_ids"]
+                    ):
+                        continue
+                    seen_ids.add(mid)
+                    new_ids.append(mid)
+
+            # 2. Chunks de matchs : passe atomique complète
+            for i in range(0, len(new_ids), self.match_batch_size):
+                chunk_ids = new_ids[i : i + self.match_batch_size]
+                collected = await self.process_match_chunk(chunk_ids)
+                remaining -= collected
+                if time.monotonic() - last_save >= self.checkpoint_interval:
+                    self.save_checkpoint()
+                    last_save = time.monotonic()
+                if remaining <= 0:
+                    break
+
+            self.log(
+                f"batch : +{len(new_ids)} ids candidats, total={self.state['total_matches']}, "
+                f"file={len(queue)}, complets={self.stats['matches_completed']}, "
+                f"req: {self.stats['ranks_fetched']} rangs / "
+                f"{self.stats['masteries_fetched']} masteries"
+            )
+
+        self.save_checkpoint()
+        summary = {
+            "platform": self.platform.value,
+            "total_matches": self.state["total_matches"],
+            "matches_completed": self.stats["matches_completed"],
+            "matches_incomplete": self.stats["matches_incomplete"],
+            "pending_contexts": len(self.state["pending_context_match_ids"]),
+            "summoners_processed": len(self.state["processed_summoner_puuids"]),
+            "queue_remaining": len(self.state["summoner_queue"]),
+            "ranks_fetched": self.stats["ranks_fetched"],
+            "masteries_fetched": self.stats["masteries_fetched"],
+            "fetch_failures": self.stats["fetch_failures"],
+        }
+        self.log(f"terminé : {summary}")
+        return summary
+
+
+# ---------------------------------------------------------------------------
+# Point d'entrée (mono-région, pour debug ou usage standalone)
+# ---------------------------------------------------------------------------
+
+
+async def async_main() -> None:
+    load_dotenv()
+
+    parser = argparse.ArgumentParser(description="Collecte régional from zero (passe atomique)")
+    parser.add_argument("--platform", type=str, default="EUW1", choices=[p.name for p in Platform])
+    parser.add_argument("--max-matches", type=int, default=2000)
+    parser.add_argument("--queue", type=int, default=420)
+    parser.add_argument("--seed-tier", type=str, default="DIAMOND")
+    parser.add_argument("--seed-division", type=str, default="I")
+    parser.add_argument("--seed-pages", type=int, default=2)
+    parser.add_argument("--req-per-window", type=int, default=90)
+    parser.add_argument("--window-seconds", type=float, default=120.0)
+    parser.add_argument("--matches-per-summoner", type=int, default=20)
+    args = parser.parse_args()
+
+    platform = Platform[args.platform]
+    budget = SlidingWindowBudget(args.req_per_window, args.window_seconds)
+    async with AsyncRiotAPIClient(platform=platform, max_concurrent=10) as client:
+        with EnrichmentStore(STORE_DB_FILE) as store:
+            writer = ContextWriter("parquet")
+            try:
+                collector = RegionCollector(
+                    client,
+                    platform,
+                    store,
+                    writer,
+                    budget,
+                    queue_ids={args.queue},
+                    matches_per_summoner=args.matches_per_summoner,
+                )
+                seeds = await collector.seed_from_ladder(
+                    args.seed_tier, args.seed_division, args.seed_pages
+                )
+                await collector.run(seeds, args.max_matches)
+            finally:
+                writer.close()
+
+
+def main() -> None:
+    asyncio.run(async_main())
+
+
+if __name__ == "__main__":
+    main()

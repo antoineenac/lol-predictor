@@ -95,6 +95,13 @@ class EnrichmentStore:
             return (False, None)
         return (True, json.loads(row[0]))
 
+    def has_masteries(self, puuid: str) -> bool:
+        """True si les masteries de ce joueur sont en base (requête légère)."""
+        row = self._conn.execute(
+            "SELECT 1 FROM masteries WHERE puuid = ? LIMIT 1", (puuid,)
+        ).fetchone()
+        return row is not None
+
     def count_ranks(self) -> int:
         """Nombre de joueurs avec un rang en base."""
         return self._conn.execute("SELECT COUNT(*) FROM ranks").fetchone()[0]

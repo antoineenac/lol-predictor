@@ -350,6 +350,24 @@ class AsyncRiotAPIClient:
         url = f"{self._platform_url(platform)}/lol/league/v4/entries/by-puuid/{puuid}"
         return await self._get(url)
 
+    async def get_league_ladder_entries(
+        self,
+        queue: str,
+        tier: str,
+        division: str,
+        page: int = 1,
+        platform: Optional[Platform] = None,
+    ) -> list[dict[str, Any]]:
+        """Entrées de la ladder League-V4 par file/tier/division (seeding from zero).
+
+        Permet de démarrer une collecte sur une région sans connaître aucun
+        joueur : ex. queue="RANKED_SOLO_5x5", tier="DIAMOND", division="I".
+        Réponse paginée (~205 entrées par page).
+        """
+        platform = platform or self.platform
+        url = f"{self._platform_url(platform)}/lol/league/v4/entries/{queue}/{tier}/{division}"
+        return await self._get(url, params={"page": page})
+
     async def get_champion_masteries(
         self, puuid: str, platform: Optional[Platform] = None
     ) -> list[dict[str, Any]]:
