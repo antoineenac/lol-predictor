@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -77,6 +78,20 @@ class ProgressAggregator:
             target = self.target_per_region * self.nb_regions
             progress = min(1.0, overall / target) if target > 0 else 0.0
             return progress, overall
+
+
+def resolve_platform_host(platform: Platform) -> bool:
+    """Pre-flight DNS : le host de la plateforme est-il résolvable ?
+
+    PH2 et TH2 n'ont pas de host DNS (constaté empiriquement) — les écarter
+    évite des minutes de retries de connexion inutiles.
+    """
+    host = f"{platform.value}.api.riotgames.com"
+    try:
+        socket.getaddrinfo(host, 443)
+        return True
+    except socket.gaierror:
+        return False
 
 
 async def run_region(
@@ -132,6 +147,15 @@ async def async_main(args: argparse.Namespace, job) -> None:
     if unknown:
         raise ValueError(f"Plateformes inconnues : {unknown} (choix : {ALL_PLATFORM_NAMES})")
     platforms = [Platform[n] for n in names]
+
+    # Pre-flight DNS : écarte les plateformes au host irresolvable (PH2, TH2)
+    reachable = [p for p in platforms if resolve_platform_host(p)]
+    unreachable = [p.name for p in platforms if p not in reachable]
+    if unreachable:
+        print(f"[SKIP] Plateformes au host DNS irresolvable : {unreachable}", file=sys.stderr)
+    platforms = reachable
+    if not platforms:
+        raise RuntimeError("Aucune plateforme joignable")
 
     aggregator = ProgressAggregator(args.max_matches_per_region, len(platforms))
     job.set_progress(0.01, f"Multi-région : {len(platforms)} plateformes en parallèle")

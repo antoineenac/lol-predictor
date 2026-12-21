@@ -64,6 +64,12 @@ def test_toutes_les_plateformes_ont_un_cluster():
         assert platform in PLATFORM_TO_CLUSTER, f"{platform.name} sans cluster"
 
 
+def test_oc1_route_vers_sea():
+    """Régression : OC1 route vers le cluster SEA (vérifié empiriquement par
+    sonde match-v5 by-puuid), pas AMERICAS comme le.mapping documenté."""
+    assert PLATFORM_TO_CLUSTER[Platform.OC1] == RegionalCluster.SEA
+
+
 # ---------------------------------------------------------------------------
 # Clé de bucket déduite de l'URL
 # ---------------------------------------------------------------------------

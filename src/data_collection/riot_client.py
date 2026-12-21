@@ -87,7 +87,12 @@ class RegionalCluster(Enum):
     SEA = "sea"
 
 
-# Mapping plateforme -> cluster régional
+# Mapping plateforme -> cluster régional (routing Match-V5 / Account-V1).
+# Vérifié empiriquement par sonde (match-v5 by-puuid d'un seed de chaque
+# plateforme interrogé sur les 4 clusters) : OC1 route vers SEA et non
+# AMERICAS contrairement au mapping documenté. PH2 et TH2 n'ont pas de host
+# DNS résolvable (plateformes injoignables — l'orchestrateur les écarte au
+# pre-flight DNS).
 PLATFORM_TO_CLUSTER: dict[Platform, RegionalCluster] = {
     Platform.EUW1: RegionalCluster.EUROPE,
     Platform.EUN1: RegionalCluster.EUROPE,
@@ -97,7 +102,7 @@ PLATFORM_TO_CLUSTER: dict[Platform, RegionalCluster] = {
     Platform.BR1: RegionalCluster.AMERICAS,
     Platform.LA1: RegionalCluster.AMERICAS,
     Platform.LA2: RegionalCluster.AMERICAS,
-    Platform.OC1: RegionalCluster.AMERICAS,
+    Platform.OC1: RegionalCluster.SEA,
     Platform.KR: RegionalCluster.ASIA,
     Platform.JP1: RegionalCluster.ASIA,
     Platform.PH2: RegionalCluster.SEA,
