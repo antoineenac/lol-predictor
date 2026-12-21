@@ -23,6 +23,7 @@ est la cible figée (1B en stretch goal, coût compute ~plusieurs jours).
 | ~~esports_games.txt~~ | ~~20.81M~~ | **ARCHIVÉ 2026-12-20** dans `data/text/_archive_esports/` (hors corpus) — template répétitif, orphelin, 53% du corpus pour la moins diverse des sources |
 | wiki_champions.txt | 1.88M | Ancienne version Fandom : boilerplate + doublons (672 lignes/364 uniques). À régénérer avec le nouveau scraper (wiki officiel) |
 | wiki_spells_detailed.txt | 0.37M | Data Dragon, propre |
+| patchnotes_wiki.txt | 1.86M | **NOUVEAU 2026-12-21** — 426 patch notes du wiki officiel (V0.8 beta 2011 → V26.x), source indépendante d'Arctic Shift |
 | wiki_mechanics.txt | 0.25M | Ancienne version Fandom |
 | items_data_dragon.txt | 88K | |
 | wiki_monsters.txt | 84K | |

@@ -60,6 +60,18 @@
 | **Décision** | **Archivé le 2026-12-20** dans `data/text/_archive_esports/` (hors corpus DAPT, `dapt.py` ne lit que `data/text/*.txt` à plat). Raisons : poids excessif (53 % du corpus) pour la source la moins diverse, template répétitif, fichier non reproductible. Réversible. Candidate à **régénération propre** (script versionné, templates diversifiés) en Phase 2 de `docs/scraping_plan.md` si besoin. La collecte Reddit compense (~5M tokens/h de meilleure qualité) |
 | **Usage** | ~~Corpus DAPT~~ → **hors corpus depuis l'archivage** |
 
+## Source 5 : Patch notes LoL — wiki officiel (ajouté le 2026-12-21)
+
+| # | Détail |
+|---|--------|
+| **URL** | `https://wiki.leagueoflegends.com/api.php` — énumération `list=allpages&apprefix=V` puis `prop=extracts&explaintext` une page à la fois |
+| **Contenu** | Patch notes complets de **426 versions** LoL PC (V0.8.x beta 2011 → V25.x/V26.x 2026) : cosmetics (skins, chromas, prix), équilibrage champions/items/runes/sorts, corrections de bugs. Filtrage LoL PC vs Wild Rift/Legends of Runeterra par regex de titre + vérification du contenu |
+| **Volume** | `patchnotes_wiki.txt` : **6,53 MB / 426 documents / 1,86M tokens** (collecté en ~4,5 min le 2026-12-21, zéro erreur) |
+| **Format** | `.txt`, documents `<<<DOC>>>` préfixés du titre de version (ex. `V25.10`) + sidecar `.seen` |
+| **Script** | `src/data_collection/scrape_patchnotes.py` (`PatchNotesScraper`) — réutilise `_BaseScraper` (retry typé) et `save_text` de `scrape_lol.py`, circuit breaker sur erreurs consécutives, `track_job` |
+| **Usage** | Corpus **DAPT**. Source **indépendante d'Arctic Shift** — lancée pendant la panne HTTP 530 de l'API Reddit (2026-12-21) pour maintenir la croissance du corpus |
+| **Relance** | `python -m src.data_collection.scrape_patchnotes --delay 0.5` (dédup automatique : un re-run n'ajoute que les nouveaux patchs) |
+
 ---
 
 ## Format de stockage global
@@ -91,3 +103,8 @@ de matchs (`data/processed/jev_dataset.jsonl`), **pas** du scraping.
 plus que Reddit + wiki officiel + Data Dragon (~19M tokens au moment de
 l'archivage, en croissance rapide). Les archives (`_archive_fandom/`,
 `_archive_esports/`) sont hors corpus et hors comptage.
+**État au 2026-12-21 22:06** : **323 MB / 76,1M tokens réels (76,1 %)** —
+Reddit (leagueoflegends 56,8M + summonerschool 16,9M) + patch notes wiki
+(1,86M, Source 5) + wiki/Data Dragon. API Arctic Shift en panne (HTTP 530)
+depuis le 2026-12-21 ~18:48 ; le scraper Reddit réessaie toutes les heures
+en automatique.
