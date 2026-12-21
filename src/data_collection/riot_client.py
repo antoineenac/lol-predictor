@@ -69,7 +69,13 @@ class Platform(Enum):
     OC1 = "oc1"
     TR1 = "tr1"
     RU = "ru"
-    SEA1 = "sea1"
+    # Plateformes SEA (ex-Garena, ajoutées en jan 2023) — "sea1" n'est PAS
+    # une valeur de routing Riot valide.
+    PH2 = "ph2"
+    SG2 = "sg2"
+    TH2 = "th2"
+    TW2 = "tw2"
+    VN2 = "vn2"
 
 
 class RegionalCluster(Enum):
@@ -94,7 +100,11 @@ PLATFORM_TO_CLUSTER: dict[Platform, RegionalCluster] = {
     Platform.OC1: RegionalCluster.AMERICAS,
     Platform.KR: RegionalCluster.ASIA,
     Platform.JP1: RegionalCluster.ASIA,
-    Platform.SEA1: RegionalCluster.SEA,
+    Platform.PH2: RegionalCluster.SEA,
+    Platform.SG2: RegionalCluster.SEA,
+    Platform.TH2: RegionalCluster.SEA,
+    Platform.TW2: RegionalCluster.SEA,
+    Platform.VN2: RegionalCluster.SEA,
 }
 
 

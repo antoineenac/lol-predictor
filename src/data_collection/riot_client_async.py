@@ -2,7 +2,11 @@
 
 Différences avec riot_client.py (synchrone) :
 - Requêtes concurrentes via aiohttp (plusieurs requêtes en vol simultanément)
-- Rate limiting partagé entre toutes les requêtes
+- Rate limiting PAR BUCKET Riot : les limites sont appliquées par clé API et
+  par région — chaque plateforme (League-V4, Champion-Mastery-V4, Summoner-V4)
+  et chaque cluster régional (Match-V5, Account-V1) a son propre bucket
+  indépendant. Un limiter par bucket (clé = hôte de l'URL) permet d'exploiter
+  le parallélisme multi-région.
 - Retry exponentiel sur 429/5xx
 - Même gestion d'erreurs typées
 
@@ -42,7 +46,7 @@ from .riot_client import (
 )
 
 # ---------------------------------------------------------------------------
-# Rate Limiter async partagé
+# Rate Limiter async par bucket
 # ---------------------------------------------------------------------------
 
 
@@ -105,6 +109,20 @@ class AsyncRateLimiter:
                 self.window_seconds = 1.0
 
 
+def bucket_key_for_url(url: str) -> str:
+    """Clé de bucket rate-limit déduite de l'hôte de l'URL.
+
+    Les rate limits Riot s'appliquent par clé API ET par région : chaque
+    plateforme (routing plateforme : League-V4, Champion-Mastery-V4,
+    Summoner-V4) et chaque cluster régional (routing régional : Match-V5,
+    Account-V1) possède son propre bucket indépendant. L'hôte de l'URL
+    identifie exactement ce bucket (ex: ``euw1`` vs ``europe``),
+    ce qui permet d'exploiter le parallélisme multi-région.
+    """
+    host = url.split("://", 1)[1]
+    return host.split(".api.riotgames.com", 1)[0]
+
+
 # ---------------------------------------------------------------------------
 # Client async principal
 # ---------------------------------------------------------------------------
@@ -142,7 +160,14 @@ class AsyncRiotAPIClient:
         self.base_delay = base_delay
         self.timeout = timeout
         self.max_concurrent = max_concurrent
+        # Un limiter par bucket Riot (clé = hôte de l'URL : plateforme ou
+        # cluster régional). self.rate_limiter reste le limiter du bucket de
+        # la plateforme par défaut (compatibilité) ; les autres buckets sont
+        # créés à la demande dans _get_limiter.
         self.rate_limiter = AsyncRateLimiter(rate_limit_requests, rate_limit_window)
+        self._limiter_params = (rate_limit_requests, rate_limit_window)
+        self._limiters: dict[str, AsyncRateLimiter] = {platform.value: self.rate_limiter}
+        self._limiters_lock = asyncio.Lock()
         self._session: Optional[aiohttp.ClientSession] = None
         self._semaphore = asyncio.Semaphore(max_concurrent)
 
@@ -176,6 +201,16 @@ class AsyncRiotAPIClient:
     def _cluster_for_platform(self, platform: Platform) -> RegionalCluster:
         return PLATFORM_TO_CLUSTER.get(platform, RegionalCluster.EUROPE)
 
+    async def _get_limiter(self, bucket_key: str) -> AsyncRateLimiter:
+        """Retourne le limiter du bucket donné, en le créant si besoin."""
+        async with self._limiters_lock:
+            limiter = self._limiters.get(bucket_key)
+            if limiter is None:
+                limiter = AsyncRateLimiter(*self._limiter_params)
+                self._limiters[bucket_key] = limiter
+                logger.info(f"Nouveau bucket rate-limit: {bucket_key}")
+            return limiter
+
     # ------------------------------------------------------------------
     # Requête HTTP async avec retry
     # ------------------------------------------------------------------
@@ -190,10 +225,11 @@ class AsyncRiotAPIClient:
         if not self._session:
             raise RuntimeError("Client non initialisé — utilise async with")
 
+        limiter = await self._get_limiter(bucket_key_for_url(url))
         last_exception: Optional[Exception] = None
 
         for attempt in range(self.max_retries + 1):
-            await self.rate_limiter.wait_if_needed()
+            await limiter.wait_if_needed()
 
             async with self._semaphore:
                 try:
@@ -202,7 +238,7 @@ class AsyncRiotAPIClient:
                         url=url,
                         params=params,
                     ) as response:
-                        self.rate_limiter.update_from_headers(dict(response.headers))
+                        limiter.update_from_headers(dict(response.headers))
 
                         if response.status == 200:
                             return await response.json()
