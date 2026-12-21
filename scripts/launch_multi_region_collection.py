@@ -152,7 +152,7 @@ async def async_main(args: argparse.Namespace, job) -> None:
             )
 
     with EnrichmentStore(STORE_DB_FILE) as store:
-        writer = ContextWriter("parquet")
+        writer = ContextWriter("parquet", flush_interval=30.0)
         try:
             async with AsyncRiotAPIClient(
                 platform=platforms[0],

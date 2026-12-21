@@ -239,13 +239,19 @@ class ContextWriter:
     """Écrit les contextes au fil de l'eau, avec skip des déjà générés.
 
     - mode « parquet » : buffer + parts (flush à PARQUET_FLUSH_CONTEXTS ou
-      PARQUET_FLUSH_INTERVAL) ; skip des paires déjà présentes.
+      ``flush_interval``) ; skip des paires déjà présentes. L'ensemble
+      ``existing_pairs`` est mis à jour à chaque flush : il reflète la vérité
+      DISQUE (utilisé par collect_region pour ne déclarer un match « pending »
+      terminé qu'une fois ses contextes réellement écrit)
     - mode « json » : un fichier par contexte ; skip si le fichier existe.
     """
 
-    def __init__(self, output_format: str, force: bool = False):
+    def __init__(
+        self, output_format: str, force: bool = False, flush_interval: float = PARQUET_FLUSH_INTERVAL
+    ):
         self.output_format = output_format
         self.force = force
+        self.flush_interval = flush_interval
         self.generated = 0
         self.skipped = 0
         self._buffer: list[dict] = []
@@ -275,10 +281,10 @@ class ContextWriter:
                 return
             self._buffer.append(context.model_dump())
             self.generated += 1
-            if len(self._buffer) >= PARQUET_FLUSH_CONTEXTS or (
-                time.monotonic() - self._last_flush >= PARQUET_FLUSH_INTERVAL
-            ):
+            if len(self._buffer) >= PARQUET_FLUSH_CONTEXTS:
                 self._flush()
+            else:
+                self.flush_if_due()
         else:
             filepath = PLAYERS_DIR / f"{context.match_id}_{context.puuid}.json"
             if filepath.exists() and not self.force:
@@ -287,6 +293,13 @@ class ContextWriter:
             with open(filepath, "w", encoding="utf-8") as f:
                 json.dump(context.model_dump(), f, indent=2)
             self.generated += 1
+
+    def flush_if_due(self, force: bool = False) -> None:
+        """Flush le buffer si l'intervalle est écoulé (ou si force=True)."""
+        if self.output_format != "parquet" or not self._buffer:
+            return
+        if force or (time.monotonic() - self._last_flush >= self.flush_interval):
+            self._flush()
 
     def _flush(self) -> None:
         if not self._buffer:
@@ -297,6 +310,11 @@ class ContextWriter:
         filepath = PLAYERS_PARQUET_DIR / f"part-{self._run_id}-{self._part_idx:04d}.parquet"
         df.to_parquet(filepath, index=False)
         logger.info(f"  Part écrite : {filepath.name} ({len(df)} lignes)")
+        # La vérité disque avance : les paires flushées ne seront plus
+        # régénérées après un redémarrage.
+        self._existing_pairs.update(
+            (row["match_id"], row["puuid"]) for row in self._buffer
+        )
         self._part_idx += 1
         self._buffer = []
         self._last_flush = time.monotonic()

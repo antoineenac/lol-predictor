@@ -152,7 +152,7 @@ def make_collector(
     parquet_dir = tmp_path / "parquet"
     monkeypatch.setattr(enrich_players, "PLAYERS_PARQUET_DIR", parquet_dir)
     store = EnrichmentStore(tmp_path / "enrichment.db")
-    writer = ContextWriter("parquet")
+    writer = ContextWriter("parquet", flush_interval=0.05)
     platform_budget = SlidingWindowBudget(max_requests=10000, window_seconds=1.0)
     if cluster_budget is None:
         cluster_budget = SlidingWindowBudget(max_requests=10000, window_seconds=1.0)
@@ -311,11 +311,10 @@ def test_passe_atomique_match_complet_du_premier_coup(tmp_path, monkeypatch):
     # Rangs et masteries en base pour les 10 joueurs
     assert store.count_ranks() == 10
     assert store.count_masteries() == 10
-    # Checkpoint : match terminé, plus rien en pending
+    # Checkpoint : match sorti des pendings (contextes flushés sur disque)
     cp = load_region_checkpoint(tmp_path / "checkpoint.json")
     assert cp["total_matches"] == 1
-    assert cp["pending_context_match_ids"] == []
-    assert "NA1_001" in cp["context_done_match_ids"]
+    assert cp["pending_contexts"] == {}
     assert summary["matches_completed"] == 1
 
 
@@ -353,11 +352,10 @@ def test_match_incomplet_reste_pending_puis_retente(tmp_path, monkeypatch):
     collector, _store, writer = make_collector(tmp_path, client, monkeypatch)
     asyncio.run(collector.run(["seed"], max_matches=1))
 
-    # Match collecté mais contextes non générés → pending
+    # Match collecté mais contextes non générés → reste dans les pendings
     cp = load_region_checkpoint(tmp_path / "checkpoint.json")
     assert cp["total_matches"] == 1
-    assert cp["pending_context_match_ids"] == ["NA1_003"]
-    assert cp["context_done_match_ids"] == []
+    assert list(cp["pending_contexts"].keys()) == ["NA1_003"]
 
     # Correction : p0 a désormais ses masteries → retente
     client.masteries["p0"] = make_masteries(100)
@@ -367,7 +365,7 @@ def test_match_incomplet_reste_pending_puis_retente(tmp_path, monkeypatch):
     rows = read_parquet_rows(tmp_path / "parquet")
     assert len(rows) == 10
     cp = load_region_checkpoint(tmp_path / "checkpoint.json")
-    assert cp["pending_context_match_ids"] == []
+    assert cp["pending_contexts"] == {}
 
 
 def test_reprise_sur_checkpoint_sans_refetch(tmp_path, monkeypatch):
@@ -484,3 +482,43 @@ def test_echec_ids_remise_en_file(tmp_path, monkeypatch):
     cp = load_region_checkpoint(tmp_path / "checkpoint.json")
     assert cp["total_matches"] == 0
     assert "seed" not in cp["processed_summoner_puuids"]
+
+
+def test_kill_sans_flush_ne_perd_pas_les_contextes(tmp_path, monkeypatch):
+    """Anti-perte : un kill avant le flush parquet laisse le match en pending.
+
+    Simule un kill : le match est collecté et ses contextes générés dans le
+    buffer, mais le process est « tué » avant tout flush (writer non closed,
+    nouveau writer au « redémarrage » qui ne voit rien sur disque).
+    """
+    puuids = [f"p{i}" for i in range(10)]
+    match = make_match("NA1_050", puuids)
+    client = FakeClient(
+        matches={"NA1_050": match},
+        ids_by_puuid={"seed": ["NA1_050"]},
+        ranks={p: [make_rank_entry(p)] for p in puuids},
+        masteries={p: make_masteries(100 + i) for i, p in enumerate(puuids)},
+    )
+    collector, _store, writer = make_collector(tmp_path, client, monkeypatch)
+
+    async def scenario() -> None:
+        # Collecte SANS run() : pas de flush final forcé
+        await collector.process_match_chunk(["NA1_050"])
+        collector._checkpoint_save(force_flush=False)  # buffer < intervalle → pas de flush
+
+    asyncio.run(scenario())
+    # « Kill » : on abandonne le writer avec son buffer non flushé
+    assert read_parquet_rows(tmp_path / "parquet") == []  # rien sur disque
+    cp = load_region_checkpoint(tmp_path / "checkpoint.json")
+    assert list(cp["pending_contexts"].keys()) == ["NA1_050"]  # toujours pending
+
+    # « Redémarrage » : nouveau collecteur + nouveau writer (disque vide)
+    collector2, _store2, writer2 = make_collector(tmp_path, client, monkeypatch)
+    assert list(collector2.state["pending_contexts"].keys()) == ["NA1_050"]
+    asyncio.run(collector2.retry_pending_contexts())
+    writer2.close()
+
+    rows = read_parquet_rows(tmp_path / "parquet")
+    assert len(rows) == 10  # contextes régénérés après le kill
+    cp = load_region_checkpoint(tmp_path / "checkpoint.json")
+    assert cp["pending_contexts"] == {}

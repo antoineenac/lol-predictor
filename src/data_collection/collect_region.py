@@ -11,18 +11,24 @@ de routing (vérifié empiriquement par rafales concurrentes) :
 
 Chaque région tourne dans sa propre tâche asyncio avec son propre checkpoint
 (reprise sur incident) et des seeds tirés de la ladder League-V4 (aucun joueur
-connu requis). Le client HTTP et les budgets de requêtes sont PARTAGÉS PAR
-HÔTE entre les régions (un client unique aux limiters par hôte + un budget à
-fenêtre glissante par hôte), calibrés SOUS la limite app (100 req/2 min en
-clé dev) pour éviter le churn de 429 : le limiter du client borne le débit
-instantané (20 req/s par hôte), le budget borne le débit SOUTENU par hôte.
+connu requis, avec repli sur les tiers inférieurs). Le client HTTP et les
+budgets de requêtes sont PARTAGÉS PAR HÔTE entre les régions (un client unique
+aux limiters par hôte + un budget à fenêtre glissante par hôte), calibrés SOUS
+les limites Riot (marge : 12 req/s et 90 req/120 s par hôte en défaut) pour
+éviter les 429 en rafale.
 
 Contrairement à la chaîne collect_fast → enrich_players, collecte et
 enrichissement sont FUSIONNÉS : chaque match est sauvegardé puis immédiatement
 enrichi (rangs + masteries de ses 10 joueurs, cachés dans le store SQLite) et
-ses contextes sont générés dans la foulée. Un match est donc complet (JSON brut
-+ 10 contextes parquet) dès sa première passe — plus d'attente entre phases.
-Pas de filtre de rang : tous les matchs de la file cible sont retenus.
+ses contextes sont générés dans la foulée. Pas de filtre de rang : tous les
+matchs de la file cible sont retenus.
+
+**Garantie anti-perte (pendings = vérité disque)** : un match reste dans
+``pending_contexts`` du checkpoint TANT QUE ses paires (match_id, puuid) ne
+sont pas réellement flushées dans un part parquet. Un kill du process ne perd
+donc jamais de contextes silencieusement : au redémarrage, les pendings sont
+régénérés (write_context déduplique contre le disque). Le balayage des
+pendings a lieu à chaque sauvegarde de checkpoint (flush + sweep).
 
 Usage:
     python -m src.data_collection.collect_region --platform NA1 --max-matches 2000
@@ -75,11 +81,11 @@ STORE_DB_FILE = DATA_RAW_DIR / "enrichment.db"
 class SlidingWindowBudget:
     """Budget de requêtes à fenêtre glissante pour calibrer le débit soutenu.
 
-    Le limiter du client borne le débit instantané par hôte (20 req/s) ; ce
-    budget borne le débit SOUTENU par hôte (ex. 90 req / 120 s) pour rester
+    Le limiter du client borne le débit instantané par hôte (avec marge) ;
+    ce budget borne le débit SOUTENU par hôte (ex. 90 req / 120 s) pour rester
     sous la fenêtre longue des headers Riot (100:120) et éviter les rafales
     de 429. Il est PARTAGÉ par hôte entre les régions : les régions d'un même
-    cluster partagent le budget du host cluster pour Match-V5.
+    cluster partagent le budget du hôte cluster pour Match-V5.
     """
 
     def __init__(self, max_requests: int, window_seconds: float) -> None:
@@ -133,8 +139,7 @@ def load_region_checkpoint(path: Path) -> dict:
         "failed_match_ids": [],
         "summoner_queue": [],
         "processed_summoner_puuids": [],
-        "pending_context_match_ids": [],
-        "context_done_match_ids": [],
+        "pending_contexts": {},
         "total_matches": 0,
     }
 
@@ -161,8 +166,9 @@ class RegionCollector:
 
     Pour chaque chunk de matchs : fetch des détails → sauvegarde JSON →
     fetch des rangs/masteries manquants des participants (cache store) →
-    génération immédiate des contextes. Un match dont un fetch échoue reste
-    en ``pending_context_match_ids`` et sera retenté au run suivant.
+    génération immédiate des contextes. Tant que les contextes d'un match ne
+    sont pas flushés sur disque, il reste dans ``pending_contexts`` et sera
+    régénéré au run suivant (anti-perte sur kill).
     """
 
     def __init__(
@@ -175,9 +181,9 @@ class RegionCollector:
         cluster_budget: SlidingWindowBudget,
         queue_ids: Optional[set[int]] = None,
         matches_per_summoner: int = 20,
-        summoner_batch_size: int = 10,
-        match_batch_size: int = 10,
-        enrich_batch_size: int = 30,
+        summoner_batch_size: int = 5,
+        match_batch_size: int = 5,
+        enrich_batch_size: int = 10,
         max_queue_size: int = 20000,
         checkpoint_interval: float = 30.0,
         matches_dir: Path = MATCHES_DIR,
@@ -211,8 +217,7 @@ class RegionCollector:
             "failed_match_ids": set(raw.get("failed_match_ids", [])),
             "summoner_queue": list(raw.get("summoner_queue", [])),
             "processed_summoner_puuids": set(raw.get("processed_summoner_puuids", [])),
-            "pending_context_match_ids": list(raw.get("pending_context_match_ids", [])),
-            "context_done_match_ids": set(raw.get("context_done_match_ids", [])),
+            "pending_contexts": {},
             "total_matches": int(raw.get("total_matches", 0)),
         }
         # Évite de re-télécharger les matchs déjà présents sur disque (toutes
@@ -236,6 +241,88 @@ class RegionCollector:
             "matches_completed": 0,
             "matches_incomplete": 0,
         }
+
+        self._load_pending_contexts(raw)
+
+    # ------------------------------------------------------------------
+    # Pendings : vérité disque + migration des anciens checkpoints
+    # ------------------------------------------------------------------
+
+    def _read_match_players(self, match_id: str) -> Optional[list[str]]:
+        """PUUIDs des participants d'un match depuis son JSON disque."""
+        try:
+            with open(self.matches_dir / f"{match_id}.json", "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return [
+                p.get("puuid", "") for p in data["info"].get("participants", [])
+            ]
+        except Exception as e:
+            self.log(f"lecture impossible {match_id} : {e}")
+            return None
+
+    def _players_on_disk(self, match_id: str, players: list[str]) -> bool:
+        """True si toutes les paires (match_id, puuid) sont flushées sur disque."""
+        pairs = self.writer.existing_pairs
+        return all((match_id, p) in pairs for p in players if p)
+
+    def _load_pending_contexts(self, raw: dict) -> None:
+        """Charge les pendings, en migrant/réparant les anciens formats.
+
+        - Nouveau format : ``pending_contexts`` = {match_id: [puuids]}.
+        - Ancien format : liste ``pending_context_match_ids`` + ``context_done_match_ids``.
+          Les matchs « done » dont les paires ne sont PAS sur disque (buffer
+          perdu lors d'un kill) sont réintégrés aux pendings — auto-réparation.
+        """
+        pending_raw = raw.get("pending_contexts")
+        if isinstance(pending_raw, dict):
+            self.state["pending_contexts"] = {
+                mid: list(players) for mid, players in pending_raw.items()
+            }
+            return
+
+        # Migration ancien format
+        old_pending = list(raw.get("pending_context_match_ids", []))
+        old_done = list(raw.get("context_done_match_ids", []))
+        if not old_pending and not old_done:
+            return
+        self.log(
+            f"migration checkpoint : {len(old_pending)} pendings, "
+            f"{len(old_done)} done à vérifier sur disque"
+        )
+        repaired = 0
+        for match_id in old_pending + old_done:
+            players = self._read_match_players(match_id)
+            if not players:
+                continue
+            if match_id in old_pending or not self._players_on_disk(match_id, players):
+                self.state["pending_contexts"][match_id] = players
+                if match_id in old_done:
+                    repaired += 1
+        if repaired:
+            self.log(f"auto-réparation : {repaired} matchs done sans contextes disque → pendings")
+
+    def _sweep_pending(self) -> int:
+        """Retire des pendings les matchs dont les contextes sont sur disque.
+
+        Returns:
+            Nombre de matchs sortis des pendings.
+        """
+        pending = self.state["pending_contexts"]
+        done = [
+            mid
+            for mid, players in pending.items()
+            if self._players_on_disk(mid, players)
+        ]
+        for mid in done:
+            del pending[mid]
+            self.stats["matches_completed"] += 1
+        return len(done)
+
+    def _checkpoint_save(self, force_flush: bool = False) -> None:
+        """Flush si dû + balayage des pendings + sauvegarde du checkpoint."""
+        self.writer.flush_if_due(force=force_flush)
+        self._sweep_pending()
+        save_region_checkpoint(self.checkpoint_path, self.state)
 
     # ------------------------------------------------------------------
     # Helpers internes
@@ -270,9 +357,6 @@ class RegionCollector:
         self.matches_dir.mkdir(parents=True, exist_ok=True)
         with open(self.matches_dir / f"{match_id}.json", "w", encoding="utf-8") as f:
             json.dump(match_data, f, indent=2)
-
-    def save_checkpoint(self) -> None:
-        save_region_checkpoint(self.checkpoint_path, self.state)
 
     # ------------------------------------------------------------------
     # Seeding from zero via la ladder League-V4
@@ -323,8 +407,10 @@ class RegionCollector:
         """Enrichit les joueurs des matchs puis génère leurs contextes.
 
         Rangs et masteries ne sont fetchés que pour les joueurs absents du
-        store (cache inter-runs et inter-régions). Un match dont il manque
-        encore des données reste en pending (retenté au run suivant).
+        store (cache inter-runs et inter-régions). write_context déduplique
+        contre le disque : régénérer un match déjà partiellement flushé ne
+        réécrit que les paires manquantes. Un match dont il manque encore des
+        données (fetch en échec) reste dans les pendings.
         """
         puuids: list[str] = []
         seen: set[str] = set()
@@ -373,9 +459,6 @@ class RegionCollector:
 
         # 3. Génération des contextes pour les matchs complets
         for match_id, data in matches.items():
-            if match_id in self.state["context_done_match_ids"]:
-                self._mark_context_done(match_id)
-                continue
             info = data["info"]
             participants = info.get("participants", [])
             players = [p.get("puuid", "") for p in participants]
@@ -383,7 +466,7 @@ class RegionCollector:
                 self._has_masteries(p) for p in players
             ):
                 self.stats["matches_incomplete"] += 1
-                continue  # reste en pending
+                continue  # reste en pending, retenté au run suivant
             masteries_map = {
                 p: (self.store.get_masteries(p)[1] or {}) for p in players if p
             }
@@ -397,20 +480,13 @@ class RegionCollector:
                 self.writer.write_context(
                     build_context(participant, info, match_id, rank, mastery_data)
                 )
-            self._mark_context_done(match_id)
-            self.stats["matches_completed"] += 1
-
-    def _mark_context_done(self, match_id: str) -> None:
-        self.state["context_done_match_ids"].add(match_id)
-        if match_id in self.state["pending_context_match_ids"]:
-            self.state["pending_context_match_ids"].remove(match_id)
 
     async def retry_pending_contexts(self) -> None:
-        """Retente les contextes des matchs en pending (JSON déjà sauvegardé)."""
-        pending = list(self.state["pending_context_match_ids"])
+        """Régénère les contextes des matchs pendings (JSON déjà sauvegardé)."""
+        pending = list(self.state["pending_contexts"].keys())
         if not pending:
             return
-        self.log(f"{len(pending)} matchs en attente de contexte — retente")
+        self.log(f"{len(pending)} matchs pendings — régénération des contextes")
         for i in range(0, len(pending), self.match_batch_size):
             chunk = pending[i : i + self.match_batch_size]
             matches: dict[str, dict] = {}
@@ -422,7 +498,7 @@ class RegionCollector:
                     self.log(f"lecture impossible {match_id} : {e}")
             if matches:
                 await self.complete_contexts(matches)
-        self.save_checkpoint()
+        self._checkpoint_save(force_flush=True)
 
     # ------------------------------------------------------------------
     # Chunk de matchs : fetch → save → enrich → contextes → BFS
@@ -455,12 +531,12 @@ class RegionCollector:
                 self._save_match_raw(data, match_id)
                 self.state["processed_match_ids"].add(match_id)
                 self.state["total_matches"] += 1
-                self.state["pending_context_match_ids"].append(match_id)
+                players = [p.get("puuid", "") for p in info.get("participants", [])]
+                self.state["pending_contexts"][match_id] = players
                 matches[match_id] = data
                 collected += 1
                 self.stats["matches_collected"] += 1
-                for p in info.get("participants", []):
-                    puuid = p.get("puuid", "")
+                for puuid in players:
                     if puuid and puuid not in seen_candidates:
                         seen_candidates.add(puuid)
                         candidate_puuids.append(puuid)
@@ -505,10 +581,11 @@ class RegionCollector:
 
         self.log(
             f"démarrage : {self.state['total_matches']} matchs déjà collectés, "
-            f"{len(queue)} summoners en file, objectif {max_matches}"
+            f"{len(queue)} summoners en file, objectif {max_matches}, "
+            f"{len(self.state['pending_contexts'])} contextes pendings"
         )
 
-        # Retente d'abord les contextes en attente d'un run précédent
+        # Régénère d'abord les contextes pendings d'un run précédent
         await self.retry_pending_contexts()
 
         remaining = max_matches - self.state["total_matches"]
@@ -537,10 +614,7 @@ class RegionCollector:
                     # puis re-découvert plus tard via les participants BFS)
                     self.state["processed_summoner_puuids"].discard(puuid)
                     self._id_failures[puuid] = self._id_failures.get(puuid, 0) + 1
-                    if (
-                        self._id_failures[puuid] < 3
-                        and len(queue) < self.max_queue_size
-                    ):
+                    if self._id_failures[puuid] < 3 and len(queue) < self.max_queue_size:
                         queue.append(puuid)
                         self._queued.add(puuid)
                     continue
@@ -560,25 +634,25 @@ class RegionCollector:
                 collected = await self.process_match_chunk(chunk_ids)
                 remaining -= collected
                 if time.monotonic() - last_save >= self.checkpoint_interval:
-                    self.save_checkpoint()
+                    self._checkpoint_save()
                     last_save = time.monotonic()
                 if remaining <= 0:
                     break
 
             self.log(
                 f"batch : +{len(new_ids)} ids candidats, total={self.state['total_matches']}, "
-                f"file={len(queue)}, complets={self.stats['matches_completed']}, "
+                f"file={len(queue)}, pendings={len(self.state['pending_contexts'])}, "
                 f"req: {self.stats['ranks_fetched']} rangs / "
                 f"{self.stats['masteries_fetched']} masteries"
             )
 
-        self.save_checkpoint()
+        self._checkpoint_save(force_flush=True)
         summary = {
             "platform": self.platform.value,
             "total_matches": self.state["total_matches"],
             "matches_completed": self.stats["matches_completed"],
             "matches_incomplete": self.stats["matches_incomplete"],
-            "pending_contexts": len(self.state["pending_context_match_ids"]),
+            "pending_contexts": len(self.state["pending_contexts"]),
             "summoners_processed": len(self.state["processed_summoner_puuids"]),
             "queue_remaining": len(self.state["summoner_queue"]),
             "ranks_fetched": self.stats["ranks_fetched"],
@@ -614,7 +688,7 @@ async def async_main() -> None:
     cluster_budget = SlidingWindowBudget(args.req_per_window, args.window_seconds)
     async with AsyncRiotAPIClient(platform=platform, max_concurrent=10) as client:
         with EnrichmentStore(STORE_DB_FILE) as store:
-            writer = ContextWriter("parquet")
+            writer = ContextWriter("parquet", flush_interval=30.0)
             try:
                 collector = RegionCollector(
                     client,
