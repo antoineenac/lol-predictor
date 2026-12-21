@@ -247,8 +247,8 @@ def main() -> None:
     parser.add_argument(
         "--req-per-window",
         type=int,
-        default=90,
-        help="Budget de requêtes par HÔTE et par fenêtre (défaut 90 < limite 100)",
+        default=96,
+        help="Budget de requêtes par HÔTE et par fenêtre (défaut 96 < limite 100)",
     )
     parser.add_argument("--window-seconds", type=float, default=120.0)
     parser.add_argument("--matches-per-summoner", type=int, default=20)

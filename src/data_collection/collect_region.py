@@ -678,7 +678,7 @@ async def async_main() -> None:
     parser.add_argument("--seed-tier", type=str, default="DIAMOND")
     parser.add_argument("--seed-division", type=str, default="I")
     parser.add_argument("--seed-pages", type=int, default=2)
-    parser.add_argument("--req-per-window", type=int, default=90)
+    parser.add_argument("--req-per-window", type=int, default=96)
     parser.add_argument("--window-seconds", type=float, default=120.0)
     parser.add_argument("--matches-per-summoner", type=int, default=20)
     args = parser.parse_args()
