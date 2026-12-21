@@ -243,9 +243,14 @@ class AsyncRiotAPIClient:
         last_exception: Optional[Exception] = None
 
         for attempt in range(self.max_retries + 1):
-            await limiter.wait_if_needed()
-
+            retry_sleep: Optional[float] = None
+            # Sémaphore AVANT limiter : la réservation de débit n'a lieu
+            # qu'une fois un slot libre, donc l'envoi suit immédiatement
+            # l'autorisation. Sans cela, les requêtes autorisées s'accumulent
+            # dans la file du sémaphore et partent en rafale à la libération
+            # (décalage allowance→envoi qui dépassait la fenêtre 20:1 Riot).
             async with self._semaphore:
+                await limiter.wait_if_needed()
                 try:
                     async with self._session.request(
                         method=method,
@@ -279,13 +284,7 @@ class AsyncRiotAPIClient:
                                 status_code=429,
                             )
                             if attempt < self.max_retries:
-                                # Jitter additif : évite que des retries
-                                # synchronisés (même sleep) re-saturent la
-                                # fenêtre ensemble — cause classique de
-                                # tempête de 429 sans progression.
-                                sleep_time = max(
-                                    retry_after, self.base_delay * (2**attempt)
-                                ) + random.uniform(0.0, 1.0)
+                                retry_sleep = self._retry_delay(attempt, retry_after)
                                 app_count = response.headers.get("X-App-Rate-Limit-Count", "?")
                                 method_count = response.headers.get(
                                     "X-Method-Rate-Limit-Count", "?"
@@ -293,49 +292,57 @@ class AsyncRiotAPIClient:
                                 logger.warning(
                                     f"429 sur {url} (app_count={app_count}, "
                                     f"method_count={method_count}), retry "
-                                    f"{attempt + 1}/{self.max_retries} dans {sleep_time:.1f}s"
+                                    f"{attempt + 1}/{self.max_retries} dans {retry_sleep:.1f}s"
                                 )
-                                await asyncio.sleep(sleep_time)
-                                continue
-                            raise last_exception
+                            else:
+                                raise last_exception
 
-                        if 500 <= response.status < 600:
+                        elif 500 <= response.status < 600:
                             last_exception = ServerError(
                                 f"Erreur serveur Riot ({response.status})",
                                 status_code=response.status,
                             )
                             if attempt < self.max_retries:
-                                sleep_time = self.base_delay * (2**attempt)
+                                retry_sleep = self._retry_delay(attempt)
                                 logger.warning(
-                                    f"Erreur {response.status}, retry {attempt + 1}/{self.max_retries} dans {sleep_time:.1f}s"
+                                    f"Erreur {response.status}, retry "
+                                    f"{attempt + 1}/{self.max_retries} dans {retry_sleep:.1f}s"
                                 )
-                                await asyncio.sleep(sleep_time)
-                                continue
-                            raise last_exception
+                            else:
+                                raise last_exception
 
-                        text = await response.text()
-                        raise RiotAPIError(
-                            f"Erreur API {response.status}: {text[:200]}",
-                            status_code=response.status,
-                        )
+                        else:
+                            text = await response.text()
+                            raise RiotAPIError(
+                                f"Erreur API {response.status}: {text[:200]}",
+                                status_code=response.status,
+                            )
 
                 except asyncio.TimeoutError:
                     last_exception = RiotAPIError(f"Timeout après {self.timeout}s sur {url}")
                     if attempt < self.max_retries:
-                        sleep_time = self.base_delay * (2**attempt)
-                        await asyncio.sleep(sleep_time)
-                        continue
-                    raise last_exception
+                        retry_sleep = self._retry_delay(attempt)
+                    else:
+                        raise last_exception
 
                 except aiohttp.ClientError as e:
                     last_exception = RiotAPIError(f"Erreur connexion: {e}")
                     if attempt < self.max_retries:
-                        sleep_time = self.base_delay * (2**attempt)
-                        await asyncio.sleep(sleep_time)
-                        continue
-                    raise last_exception
+                        retry_sleep = self._retry_delay(attempt)
+                    else:
+                        raise last_exception
+
+            # Sleep de retry HORS sémaphore : ne pas monopoliser un slot
+            # pendant l'attente (le jitter désynchronise les retries).
+            if retry_sleep is not None:
+                await asyncio.sleep(retry_sleep)
 
         raise last_exception or RiotAPIError("Erreur inconnue")
+
+    def _retry_delay(self, attempt: int, retry_after: float = 0.0) -> float:
+        """Délai de retry exponentiel avec jitter additif (0-1 s)."""
+        base = max(retry_after, self.base_delay * (2**attempt))
+        return base + random.uniform(0.0, 1.0)
 
     async def _get(self, url: str, params: Optional[dict[str, Any]] = None) -> Any:
         return await self._request("GET", url, params=params)
