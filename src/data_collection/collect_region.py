@@ -284,23 +284,36 @@ class RegionCollector:
         division: str = "I",
         pages: int = 2,
         queue_name: str = "RANKED_SOLO_5x5",
+        fallback_tiers: tuple[str, ...] = ("EMERALD", "PLATINUM", "GOLD"),
     ) -> list[str]:
-        """Seeds from zero : PUUIDs de la ladder (aucun joueur connu requis)."""
-        puuids: list[str] = []
-        for page in range(1, pages + 1):
-            await self.platform_budget.acquire(1)
-            try:
-                entries = await self.client.get_league_ladder_entries(
-                    queue_name, tier, division, page, self.platform
+        """Seeds from zero : PUUIDs de la ladder (aucun joueur connu requis).
+
+        Si le tier demandé ne renvoie aucun joueur sur cette région (petits
+        serveurs SEA par ex.), retombe sur les tiers inférieurs.
+        """
+        for candidate_tier in (tier, *fallback_tiers):
+            puuids: list[str] = []
+            for page in range(1, pages + 1):
+                await self.platform_budget.acquire(1)
+                try:
+                    entries = await self.client.get_league_ladder_entries(
+                        queue_name, candidate_tier, division, page, self.platform
+                    )
+                except RiotAPIError as e:
+                    self.log(f"seed ladder {candidate_tier} page {page} échouée : {e}")
+                    break
+                if not entries:
+                    break
+                puuids.extend(e["puuid"] for e in entries if e.get("puuid"))
+            if puuids:
+                self.log(
+                    f"{len(puuids)} seeds ladder ({candidate_tier} {division}, "
+                    f"{pages} pages max)"
                 )
-            except RiotAPIError as e:
-                self.log(f"seed ladder page {page} échouée : {e}")
-                break
-            if not entries:
-                break
-            puuids.extend(e["puuid"] for e in entries if e.get("puuid"))
-        self.log(f"{len(puuids)} seeds ladder ({tier} {division}, {pages} pages max)")
-        return puuids
+                return puuids
+            self.log(f"ladder {candidate_tier} vide sur {self.platform.value}, tier suivant")
+        self.log("aucun seed ladder trouvé (tous tiers essayés)")
+        return []
 
     # ------------------------------------------------------------------
     # Enrichissement + génération de contextes (cœur atomique)

@@ -155,7 +155,9 @@ async def async_main(args: argparse.Namespace, job) -> None:
         writer = ContextWriter("parquet")
         try:
             async with AsyncRiotAPIClient(
-                platform=platforms[0], max_concurrent=args.max_concurrent
+                platform=platforms[0],
+                max_concurrent=args.max_concurrent,
+                rate_limit_requests=args.req_per_second,
             ) as client:
                 results = await asyncio.gather(
                     *[
@@ -209,6 +211,16 @@ def main() -> None:
     parser.add_argument("--seed-division", type=str, default="I")
     parser.add_argument("--seed-pages", type=int, default=2)
     parser.add_argument(
+        "--req-per-second",
+        type=int,
+        default=12,
+        help=(
+            "Plafond de req/s PAR HÔTE (défaut 12 < limite Riot 20) : la marge "
+            "absorbe le décalage de fenêtre client/serveur qui déclenchait des "
+            "429 en rafale à 20 req/s pile"
+        ),
+    )
+    parser.add_argument(
         "--req-per-window",
         type=int,
         default=90,
@@ -216,9 +228,9 @@ def main() -> None:
     )
     parser.add_argument("--window-seconds", type=float, default=120.0)
     parser.add_argument("--matches-per-summoner", type=int, default=20)
-    parser.add_argument("--summoner-batch-size", type=int, default=10)
-    parser.add_argument("--match-batch-size", type=int, default=10)
-    parser.add_argument("--enrich-batch-size", type=int, default=30)
+    parser.add_argument("--summoner-batch-size", type=int, default=5)
+    parser.add_argument("--match-batch-size", type=int, default=5)
+    parser.add_argument("--enrich-batch-size", type=int, default=10)
     parser.add_argument(
         "--max-concurrent",
         type=int,

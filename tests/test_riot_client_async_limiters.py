@@ -162,6 +162,27 @@ def test_update_headers_ne_touche_que_le_bucket_concerne():
     asyncio.run(scenario())
 
 
+def test_hard_cap_jamais_depasse_par_les_headers():
+    """Le plafond constructeur (marge sous les 20 req/s Riot) est respecté.
+
+    Régression : à 20 req/s pile, le décalage de fenêtre client/serveur
+    déclenchait des 429 en rafale ; l'orchestrateur tourne à 12 req/s.
+    """
+
+    async def scenario() -> None:
+        client = AsyncRiotAPIClient(api_key="RGAPI-test", rate_limit_requests=12)
+        limiter = await client._get_limiter("euw1")
+
+        limiter.update_from_headers({"X-App-Rate-Limit": "100:120,20:1"})
+        assert limiter.max_requests == 12, "le header ne doit pas dépasser le cap"
+
+        # Un header plus strict que le cap reste appliqué
+        limiter.update_from_headers({"X-App-Rate-Limit": "10:1,100:120"})
+        assert limiter.max_requests == 10
+
+    asyncio.run(scenario())
+
+
 def test_client_cree_un_limiter_par_hote_de_requete():
     """Le client dérive bien le bucket depuis l'URL de chaque endpoint."""
 

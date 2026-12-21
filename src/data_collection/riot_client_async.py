@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -55,10 +56,18 @@ class AsyncRateLimiter:
     """Rate limiter async basé sur une fenêtre glissante.
 
     Thread-safe pour usage concurrent : utilise un asyncio.Lock.
+
+    Attributes:
+        hard_cap: Plafond absolu de req/s (valeur du constructeur client).
+            ``update_from_headers`` ne peut jamais dépasser ce plafond — cela
+            permet à l'appelant de garder une MARGE sous la limite Riot
+            (ex. 12 req/s au lieu de 20) pour absorber le décalage de fenêtre
+            entre le limiter glissant client et la fenêtre côté Riot.
     """
 
     max_requests: int = 20
     window_seconds: float = 1.0
+    hard_cap: Optional[int] = None
     _timestamps: list[float] = field(default_factory=list)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -102,7 +111,8 @@ class AsyncRateLimiter:
                     continue
 
         if best_ratio is not None:
-            new_max = int(max(10, min(20, best_ratio)))
+            cap = self.hard_cap if self.hard_cap is not None else 20
+            new_max = int(max(10, min(cap, best_ratio)))
             if new_max != self.max_requests:
                 logger.info(f"Rate limit ajusté: {new_max} req/s (header Riot)")
                 self.max_requests = new_max
@@ -163,9 +173,13 @@ class AsyncRiotAPIClient:
         # Un limiter par bucket Riot (clé = hôte de l'URL : plateforme ou
         # cluster régional). self.rate_limiter reste le limiter du bucket de
         # la plateforme par défaut (compatibilité) ; les autres buckets sont
-        # créés à la demande dans _get_limiter.
-        self.rate_limiter = AsyncRateLimiter(rate_limit_requests, rate_limit_window)
-        self._limiter_params = (rate_limit_requests, rate_limit_window)
+        # créés à la demande dans _get_limiter. hard_cap = rate_limit_requests
+        # : update_from_headers ne dépassera jamais ce plafond (marge possible
+        # sous la limite Riot de 20 req/s).
+        self.rate_limiter = AsyncRateLimiter(
+            rate_limit_requests, rate_limit_window, hard_cap=rate_limit_requests
+        )
+        self._limiter_params = (rate_limit_requests, rate_limit_window, rate_limit_requests)
         self._limiters: dict[str, AsyncRateLimiter] = {platform.value: self.rate_limiter}
         self._limiters_lock = asyncio.Lock()
         self._session: Optional[aiohttp.ClientSession] = None
@@ -265,7 +279,13 @@ class AsyncRiotAPIClient:
                                 status_code=429,
                             )
                             if attempt < self.max_retries:
-                                sleep_time = max(retry_after, self.base_delay * (2**attempt))
+                                # Jitter additif : évite que des retries
+                                # synchronisés (même sleep) re-saturent la
+                                # fenêtre ensemble — cause classique de
+                                # tempête de 429 sans progression.
+                                sleep_time = max(
+                                    retry_after, self.base_delay * (2**attempt)
+                                ) + random.uniform(0.0, 1.0)
                                 app_count = response.headers.get("X-App-Rate-Limit-Count", "?")
                                 method_count = response.headers.get(
                                     "X-Method-Rate-Limit-Count", "?"
