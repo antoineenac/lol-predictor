@@ -99,13 +99,17 @@ Math confirmée : ~50–60 tokens/commentaire brut → 1M commentaires ≈ 50–
 Math : ~50–60 tokens/commentaire → 1M commentaires ≈ 50–60M tokens.
 6–12 mois d'archive sur 5–8 subs suffisent.
 
-### Phase 2 — Sources qualité complémentaires (~10–20M tokens) — à faire
+### Phase 2 — Sources qualité complémentaires (~10–20M tokens) — 🟡 en cours
 
-- Patch notes officielles (archive Riot / wiki)
+- ~~Patch notes officielles (archive Riot / wiki)~~ → **✅ fait (2026-12-21)** :
+  `src/data_collection/scrape_patchnotes.py` scrape les ~700 pages de versions
+  du wiki officiel (V1.0.0.120 → V25.x, filtrage LoL PC vs Wild Rift/LoR),
+  lancée pendant la panne Arctic Shift. Volume mesuré dans
+  `docs/scraping_sources.md` (Source 5).
 - Wiki complet par catégories via API MediaWiki (lore, mécaniques, esports)
 - Liquipedia via son API officielle (respect ToS)
 - Régénérer `esports_games.txt` via script versionné (patch rempli, templates
-  diversifiés) ou le déprécier
+  diversifiés) ou le laisser archivé (`_archive_esports/`)
 
 ### Phase 3 — Gestion de corpus — à faire
 
