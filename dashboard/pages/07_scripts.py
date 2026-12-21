@@ -1,8 +1,12 @@
 """Page Scripts — vue d'ensemble dynamique des jobs (scripts, agents).
 
 Lit le registre ``runs/*.json`` (voir ``src/utils/job_registry.py``) et
-s'actualise automatiquement toutes les 5 secondes : jobs en cours avec
-progression, objectif et lanceur, puis historique des jobs terminés.
+s'actualise automatiquement toutes les 5 secondes. Trois parties bien
+séparées pour visualiser ce qui tourne et ce qui ne tourne plus :
+1. **Requêtes en cours** (running / queued) avec progression et objectif ;
+2. **Requêtes obsolètes** (heartbeat perdu > 2 min — agent crashé, machine
+   éteinte) ;
+3. **Historique** des requêtes terminées ou échouées.
 """
 
 from __future__ import annotations
@@ -58,54 +62,83 @@ def _pill(status: str) -> str:
     )
 
 
+def _job_card(job: dict, stale: bool = False) -> None:
+    """Affiche la carte d'une requête (active ou obsolète)."""
+    status = job["effective_status"]
+    border_color = RED if stale else ORANGE
+    with st.container(border=True):
+        head = st.columns([3, 1])
+        head[0].markdown(
+            f"**`{job.get('script', '?')}`**  {_pill(status)}",
+            unsafe_allow_html=True,
+        )
+        head[1].markdown(
+            f"<div style='text-align:right; color:{TEXT}; font-size:0.85em;'>"
+            f"lancé par <b>{job.get('launched_by', '?')}</b><br/>"
+            f"{job.get('host', '?')} · pid {job.get('pid', '?')}</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(f"🎯 {job.get('objective', '')}")
+        progress = job.get("progress")
+        message = job.get("message", "")
+        if progress is not None:
+            st.progress(float(progress), text=f"{progress:.0%} — {message}")
+        elif message:
+            st.caption(message)
+        st.caption(
+            f"Démarré {_ago(job.get('started_at', ''))} · "
+            f"dernière activité {_ago(job.get('updated_at', ''))}"
+        )
+        if stale:
+            st.markdown(
+                f"<div style='color:{RED}; font-size:0.9em;'>⚠️ <b>Heartbeat perdu</b> — "
+                f"plus de nouvelle depuis {_ago(job.get('updated_at', ''))} "
+                f"(seuil {STALE_AFTER_SECONDS} s). Le processus est probablement mort "
+                f"(agent crashé, machine éteinte) : à vérifier et relancer si besoin.</div>",
+                unsafe_allow_html=True,
+            )
+
+
 @st.fragment(run_every="5s")
 def jobs_panel() -> None:
-    """Panneau auto-actualisé : métriques, jobs actifs, historique."""
+    """Panneau auto-actualisé : métriques, requêtes en cours, obsolètes, historique."""
     jobs = load_jobs()
-    active = [j for j in jobs if j["effective_status"] in ("running", "queued", "stale")]
+    running = [j for j in jobs if j["effective_status"] in ("running", "queued")]
+    stale = [j for j in jobs if j["effective_status"] == "stale"]
     history = [j for j in jobs if j["effective_status"] in ("done", "failed")]
 
-    cols = st.columns(4)
-    cols[0].metric("En cours", sum(1 for j in active if j["effective_status"] == "running"))
-    cols[1].metric("En file / obsolètes", sum(1 for j in active if j["effective_status"] != "running"))
-    cols[2].metric("Terminés", sum(1 for j in history if j["effective_status"] == "done"))
-    cols[3].metric("Échoués", sum(1 for j in history if j["effective_status"] == "failed"))
+    cols = st.columns(5)
+    cols[0].metric("▶️ En cours", sum(1 for j in running if j["effective_status"] == "running"))
+    cols[1].metric("⏳ En file", sum(1 for j in running if j["effective_status"] == "queued"))
+    cols[2].metric("⚠️ Obsolètes", len(stale))
+    cols[3].metric("✅ Terminées", sum(1 for j in history if j["effective_status"] == "done"))
+    cols[4].metric("❌ Échouées", sum(1 for j in history if j["effective_status"] == "failed"))
 
-    st.subheader("Jobs actifs")
-    if not active:
+    # --- Partie 1 : ce qui tourne ------------------------------------------
+    st.subheader("▶️ Requêtes en cours")
+    if not running:
         st.info(
-            "Aucun job actif pour le moment. Les scripts qui se déclarent dans "
+            "Aucune requête en cours pour le moment. Les scripts qui se déclarent dans "
             "`runs/` (via `src.utils.job_registry.track_job`) apparaissent ici "
             "automatiquement, toutes les 5 secondes."
         )
-    for job in active:
-        status = job["effective_status"]
-        with st.container(border=True):
-            head = st.columns([3, 1])
-            head[0].markdown(
-                f"**`{job.get('script', '?')}`**  {_pill(status)}",
-                unsafe_allow_html=True,
-            )
-            head[1].markdown(
-                f"<div style='text-align:right; color:{TEXT}; font-size:0.85em;'>"
-                f"lancé par <b>{job.get('launched_by', '?')}</b><br/>"
-                f"{job.get('host', '?')} · pid {job.get('pid', '?')}</div>",
-                unsafe_allow_html=True,
-            )
-            st.markdown(f"🎯 {job.get('objective', '')}")
-            progress = job.get("progress")
-            message = job.get("message", "")
-            if progress is not None:
-                st.progress(float(progress), text=f"{progress:.0%} — {message}")
-            elif message:
-                st.caption(message)
-            st.caption(
-                f"Démarré {_ago(job.get('started_at', ''))} · "
-                f"dernière activité {_ago(job.get('updated_at', ''))}"
-                + (" ⚠️ heartbeat perdu" if status == "stale" else "")
-            )
+    for job in running:
+        _job_card(job)
 
-    st.subheader("Historique récent")
+    # --- Partie 2 : ce qui ne tourne plus (heartbeat perdu) -----------------
+    st.subheader("⚠️ Requêtes obsolètes")
+    st.caption(
+        f"Requêtes lancées dont le heartbeat n'a plus émis depuis plus de "
+        f"{STALE_AFTER_SECONDS} s — le processus est probablement mort. "
+        "Elles restent listées ici tant que personne ne les relance ou ne les purge."
+    )
+    if not stale:
+        st.success("Aucune requête obsolète : tout ce qui a été lancé tourne encore ou s'est terminé proprement.")
+    for job in stale:
+        _job_card(job, stale=True)
+
+    # --- Partie 3 : historique ----------------------------------------------
+    st.subheader("📜 Historique")
     if history:
         rows = [
             {
@@ -118,9 +151,14 @@ def jobs_panel() -> None:
             }
             for j in history[:25]
         ]
-        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.dataframe(
+            pd.DataFrame(rows),
+            width="stretch",
+            hide_index=True,
+            height=min(35 * (len(rows) + 1) + 10, 500),
+        )
     else:
-        st.caption("Aucun job terminé pour l'instant.")
+        st.caption("Aucune requête terminée pour l'instant.")
 
 
 def main() -> None:
@@ -129,11 +167,11 @@ def main() -> None:
     hero(
         "⚙️ Scripts",
         "Vue d'ensemble dynamique des scripts qui tournent : objectif, progression, "
-        "lanceur (manuel, agent, cron) et historique.",
+        "lanceur (manuel, agent, cron) — et ce qui ne tourne plus (obsolètes).",
     )
     st.caption(
         f"Actualisation automatique toutes les 5 s · registre `runs/` · "
-        f"heartbeat {HEARTBEAT_SECONDS} s · job marqué obsolète après "
+        f"heartbeat {HEARTBEAT_SECONDS} s · requête marquée obsolète après "
         f"{STALE_AFTER_SECONDS} s sans nouvelle."
     )
 

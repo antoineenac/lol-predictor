@@ -2,8 +2,8 @@
 
 Le corpus `data/text/` alimente UNIQUEMENT le DAPT (adaptation de domaine du
 LLM, voir page DAPT) — les prompts JEV viennent des features de matchs, pas
-du scraping. Volumes mesurés en direct depuis les fichiers + relevé chiffré
-de la session scraping (2026-12-20 22:37). Plan : `docs/scraping_plan.md`,
+du scraping. Volumes mesurés en direct depuis les fichiers + dernières mesures
+de la session scraping. Plan : `docs/scraping_plan.md`,
 relevé détaillé : `docs/scraping_sources.md`.
 """
 
@@ -23,10 +23,12 @@ TEXT_DIR = ROOT / "data" / "text"
 CORPUS_STATS = TEXT_DIR / "corpus_stats.json"
 TOKEN_TARGET = 100_000_000  # cible figée : 100M tokens dédupliqués de qualité
 
-# Dernière mesure complète du corpus (session scraping, 2026-12-20 22:37).
-MEASURED_TOKENS = 34_000_000
-MEASURED_AT = "2026-12-20 22:37"
-GROWTH_PER_HOUR = 5_000_000  # ~5M tokens/h via Reddit
+# Dernière mesure complète du corpus (session scraping, tokenizer Qwen2.5 réel).
+# esports_games.txt a été ARCHIVÉ (décision utilisateur) → le corpus actif est
+# maintenant 100 % Reddit + wiki officiel + Data Dragon + patch notes.
+MEASURED_TOKENS = 76_100_000
+MEASURED_AT = "dernière mesure de la session scraping"
+GROWTH_PER_HOUR = 6_000_000  # ~5-7M tokens/h via Reddit
 
 
 @st.cache_data(ttl=60)
@@ -64,27 +66,30 @@ def main() -> None:
         "(session scraping, tokenizer Qwen2.5 réel)",
     )
     st.caption(
-        "Corpus en croissance live (collecte Reddit en cours). Pour une mesure exacte à "
-        "jour : `python -m src.data_collection.count_tokens` (stats dans "
+        "Corpus en croissance live (collecte Reddit en cours). Dernière mesure complète : "
+        f"{MEASURED_AT} — pour une mesure exacte à jour : "
+        "`python -m src.data_collection.count_tokens` (stats dans "
         "`data/text/corpus_stats.json`). Cible figée : 100M tokens dédupliqués de qualité "
-        "(Gururangan et al. 2020 : des gains DAPT même avec des corpus plus petits)."
+        "(Gururangan et al. 2020 : des gains DAPT même avec des corpus plus petits). "
+        "Le corpus actif est maintenant 100 % Reddit + wiki officiel + Data Dragon + "
+        "patch notes (esports_games archivé)."
     )
 
     # ------------------------------------------------------------------
-    st.header("Les sources (relevé chiffré du 2026-12-20 22:37)")
+    st.header("Les sources (corpus actif)")
     sources = pd.DataFrame(
         [
             {
                 "Source": "💬 Reddit via Arctic Shift",
                 "Contenu": "Posts + commentaires, filtrés (score ≥ 2, ≥ 100 cars, deleted/removed et bots AutoMod exclus)",
-                "Volume": "~55 Mo · ~98K docs · **~12,65M tokens** (en croissance ~5M/h)",
+                "Volume": "≈ 314 Mo · **~74M tokens** (l'essentiel du corpus, croissance ~5-7M/h)",
                 "Script": "scrape_massive.py --reddit (via scrape_lol.py)",
             },
             {
-                "Source": "⚠️ esports_games.txt (legacy)",
-                "Contenu": "139 119 lignes, template fixe « Match de… Picks/Bans… », champ patch vide — diversité quasi nulle, origine non reproductible (orphelin)",
-                "Volume": "57,7 Mo · **20,8M tokens = 61 % du corpus**",
-                "Script": "aucun — candidat à dépréciation/régénération (Phase 2)",
+                "Source": "📜 Patch notes (wiki officiel Riot)",
+                "Contenu": "426 patch notes, de V0.8 beta (2011) à V26.x (2026), format <<<DOC>>>",
+                "Volume": "6,53 Mo · **1,86M tokens** (collectés en ~4,5 min, zéro erreur)",
+                "Script": "scrape_patchnotes.py — a servi de source de secours pendant la panne Arctic Shift (HTTP 530)",
             },
             {
                 "Source": "🎮 Data Dragon (Riot)",
@@ -101,6 +106,12 @@ def main() -> None:
         ]
     )
     st.dataframe(sources, width="stretch", hide_index=True, height=280)
+    st.caption(
+        "Volumes Reddit déduits du total corpus moins les autres sources. "
+        "**Archives (hors corpus DAPT)** : `esports_games.txt` (56 Mo / 20,8M tokens, "
+        "template répétitif non reproductible) déplacé dans `data/text/_archive_esports/` "
+        "(décision utilisateur) ; ancien wiki Fandom dans `data/text/_archive_fandom/`."
+    )
 
     with st.expander("🗂️ Subreddits : validés dans l'archive vs morts") :
         col1, col2 = st.columns(2)
@@ -179,7 +190,8 @@ def main() -> None:
         "📄 Plan complet : `docs/scraping_plan.md` · relevé détaillé des sources : "
         "`docs/scraping_sources.md` · comptage tokens : "
         "`python -m src.data_collection.count_tokens` · scraping massif : "
-        "`python -m src.data_collection.scrape_massive --reddit --start 2024-01-01 --loop`"
+        "`python -m src.data_collection.scrape_massive --reddit --start 2024-01-01 --loop` · "
+        "patch notes : `python -m src.data_collection.scrape_patchnotes`"
     )
 
 
