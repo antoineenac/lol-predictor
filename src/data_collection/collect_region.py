@@ -1,17 +1,21 @@
 """Collecte multi-région from zero — passe ATOMIQUE match + contexte joueur.
 
-Conçu pour exploiter l'indépendance des buckets de rate limit Riot par région
-(vérifié empiriquement : les compteurs ``X-App-Rate-Limit-Count`` évoluent
-indépendamment par plateforme). Chaque région tourne dans sa propre tâche
-asyncio avec :
+Conçu pour exploiter l'indépendance des buckets de rate limit Riot par hôte
+de routing (vérifié empiriquement par rafales concurrentes) :
 
-- son propre client (routing plateforme dédié) ;
-- son propre budget de requêtes à fenêtre glissante, calibré SOUS la limite
-  app de la clé (100 req/2 min en clé dev) pour éviter le churn de 429 —
-  le limiter du client borne le débit instantané (20 req/s), ce budget borne
-  le débit SOUTENU ;
-- son propre checkpoint (reprise sur incident) ;
-- des seeds tirés de la ladder League-V4 (aucun joueur connu requis).
+- **16 hôtes plateforme** (``euw1.api...`` etc.) pour League-V4,
+  Champion-Mastery-V4, Summoner-V4 — indépendants entre plateformes ;
+- **4 hôtes cluster** (``europe/americas/asia/sea.api...``) pour Match-V5 et
+  Account-V1 — indépendants entre clusters mais PARTAGÉS par toutes les
+  plateformes du cluster (ex. europe = EUW1+EUN1+TR1+RU).
+
+Chaque région tourne dans sa propre tâche asyncio avec son propre checkpoint
+(reprise sur incident) et des seeds tirés de la ladder League-V4 (aucun joueur
+connu requis). Le client HTTP et les budgets de requêtes sont PARTAGÉS PAR
+HÔTE entre les régions (un client unique aux limiters par hôte + un budget à
+fenêtre glissante par hôte), calibrés SOUS la limite app (100 req/2 min en
+clé dev) pour éviter le churn de 429 : le limiter du client borne le débit
+instantané (20 req/s par hôte), le budget borne le débit SOUTENU par hôte.
 
 Contrairement à la chaîne collect_fast → enrich_players, collecte et
 enrichissement sont FUSIONNÉS : chaque match est sauvegardé puis immédiatement
@@ -71,11 +75,11 @@ STORE_DB_FILE = DATA_RAW_DIR / "enrichment.db"
 class SlidingWindowBudget:
     """Budget de requêtes à fenêtre glissante pour calibrer le débit soutenu.
 
-    Le limiter du client borne le débit instantané (20 req/s) ; ce budget borne
-    le débit SOUTENU (ex. 90 req / 120 s) pour rester sous la fenêtre longue
-    des headers Riot (100:120) et éviter les rafales de 429. Chaque région a
-    le sien : les buckets Riot étant indépendants par région, les budgets se
-    cumulent en parallèle.
+    Le limiter du client borne le débit instantané par hôte (20 req/s) ; ce
+    budget borne le débit SOUTENU par hôte (ex. 90 req / 120 s) pour rester
+    sous la fenêtre longue des headers Riot (100:120) et éviter les rafales
+    de 429. Il est PARTAGÉ par hôte entre les régions : les régions d'un même
+    cluster partagent le budget du host cluster pour Match-V5.
     """
 
     def __init__(self, max_requests: int, window_seconds: float) -> None:
@@ -167,7 +171,8 @@ class RegionCollector:
         platform: Platform,
         store: EnrichmentStore,
         writer: ContextWriter,
-        budget: SlidingWindowBudget,
+        platform_budget: SlidingWindowBudget,
+        cluster_budget: SlidingWindowBudget,
         queue_ids: Optional[set[int]] = None,
         matches_per_summoner: int = 20,
         summoner_batch_size: int = 10,
@@ -183,7 +188,12 @@ class RegionCollector:
         self.platform = platform
         self.store = store
         self.writer = writer
-        self.budget = budget
+        # Budgets PAR HÔTE partagés entre régions : platform_budget pour les
+        # endpoints plateforme (ladder, rangs, masteries), cluster_budget pour
+        # Match-V5 (IDs + détails) — partagé avec les autres plateformes du
+        # même cluster régional.
+        self.platform_budget = platform_budget
+        self.cluster_budget = cluster_budget
         self.queue_ids = queue_ids
         self.matches_per_summoner = matches_per_summoner
         self.summoner_batch_size = summoner_batch_size
@@ -278,7 +288,7 @@ class RegionCollector:
         """Seeds from zero : PUUIDs de la ladder (aucun joueur connu requis)."""
         puuids: list[str] = []
         for page in range(1, pages + 1):
-            await self.budget.acquire(1)
+            await self.platform_budget.acquire(1)
             try:
                 entries = await self.client.get_league_ladder_entries(
                     queue_name, tier, division, page, self.platform
@@ -316,7 +326,7 @@ class RegionCollector:
         needing_ranks = [p for p in puuids if not self._has_rank(p)]
         for j in range(0, len(needing_ranks), self.enrich_batch_size):
             sub = needing_ranks[j : j + self.enrich_batch_size]
-            await self.budget.acquire(len(sub))
+            await self.platform_budget.acquire(len(sub))
             result = await self.client.get_league_entries_batch(sub, self.platform)
             for puuid, entries in result.items():
                 if entries is None:
@@ -336,7 +346,7 @@ class RegionCollector:
         needing_masteries = [p for p in puuids if not self._has_masteries(p)]
         for j in range(0, len(needing_masteries), self.enrich_batch_size):
             sub = needing_masteries[j : j + self.enrich_batch_size]
-            await self.budget.acquire(len(sub))
+            await self.platform_budget.acquire(len(sub))
             result = await self.client.get_champion_masteries_batch(sub, self.platform)
             for puuid, masteries in result.items():
                 if masteries is None:
@@ -411,7 +421,7 @@ class RegionCollector:
         Returns:
             Nombre de matchs collectés (JSON sauvegardé).
         """
-        await self.budget.acquire(len(chunk_ids))
+        await self.cluster_budget.acquire(len(chunk_ids))
         results = await self.client.get_matches_batch(chunk_ids, self.platform)
 
         matches: dict[str, dict] = {}
@@ -499,7 +509,7 @@ class RegionCollector:
             self.state["summoner_queue"] = queue
 
             # 1. IDs de matchs du batch (filtre queue côté API si mono-file)
-            await self.budget.acquire(len(batch))
+            await self.cluster_budget.acquire(len(batch))
             ids_result = await self.client.get_match_ids_batch(
                 batch,
                 self.platform,
@@ -587,7 +597,8 @@ async def async_main() -> None:
     args = parser.parse_args()
 
     platform = Platform[args.platform]
-    budget = SlidingWindowBudget(args.req_per_window, args.window_seconds)
+    platform_budget = SlidingWindowBudget(args.req_per_window, args.window_seconds)
+    cluster_budget = SlidingWindowBudget(args.req_per_window, args.window_seconds)
     async with AsyncRiotAPIClient(platform=platform, max_concurrent=10) as client:
         with EnrichmentStore(STORE_DB_FILE) as store:
             writer = ContextWriter("parquet")
@@ -597,7 +608,8 @@ async def async_main() -> None:
                     platform,
                     store,
                     writer,
-                    budget,
+                    platform_budget,
+                    cluster_budget,
                     queue_ids={args.queue},
                     matches_per_summoner=args.matches_per_summoner,
                 )

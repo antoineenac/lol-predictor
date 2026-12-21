@@ -146,19 +146,23 @@ def make_collector(
     client: FakeClient,
     monkeypatch: pytest.MonkeyPatch,
     platform: Platform = Platform.NA1,
+    cluster_budget: SlidingWindowBudget | None = None,
 ) -> tuple[RegionCollector, EnrichmentStore, ContextWriter]:
     """Collecteur câblé sur des répertoires temporaires."""
     parquet_dir = tmp_path / "parquet"
     monkeypatch.setattr(enrich_players, "PLAYERS_PARQUET_DIR", parquet_dir)
     store = EnrichmentStore(tmp_path / "enrichment.db")
     writer = ContextWriter("parquet")
-    budget = SlidingWindowBudget(max_requests=10000, window_seconds=1.0)
+    platform_budget = SlidingWindowBudget(max_requests=10000, window_seconds=1.0)
+    if cluster_budget is None:
+        cluster_budget = SlidingWindowBudget(max_requests=10000, window_seconds=1.0)
     collector = RegionCollector(
         client,  # type: ignore[arg-type]
         platform,
         store,
         writer,
-        budget,
+        platform_budget,
+        cluster_budget,
         queue_ids={420},
         matches_dir=tmp_path / "matches",
         checkpoint_path=tmp_path / "checkpoint.json",
@@ -238,6 +242,41 @@ def test_budget_parametres_invalides():
         SlidingWindowBudget(max_requests=0, window_seconds=1.0)
     with pytest.raises(ValueError):
         SlidingWindowBudget(max_requests=1, window_seconds=0.0)
+
+
+def test_budget_cluster_partage_entre_regions_du_meme_cluster(tmp_path, monkeypatch):
+    """Deux régions d'un même cluster partagent le budget du hôte cluster.
+
+    EUW1 et EUN1 routent Match-V5 via le même hôte ``europe`` : leurs
+    requêtes Match-V5 doivent consommer le MÊME budget (sinon saturation
+    du bucket cluster et rafales de 429).
+    """
+    shared_cluster_budget = SlidingWindowBudget(max_requests=2, window_seconds=0.3)
+    puuids = [f"p{i}" for i in range(10)]
+    match = make_match("EUW1_100", puuids)
+    client = FakeClient(
+        matches={"EUW1_100": match},
+        ids_by_puuid={"seed": ["EUW1_100"]},
+        ranks={p: [make_rank_entry(p)] for p in puuids},
+        masteries={p: make_masteries(100 + i) for i, p in enumerate(puuids)},
+    )
+    c1, _, _ = make_collector(
+        tmp_path / "r1", client, monkeypatch,
+        platform=Platform.EUW1, cluster_budget=shared_cluster_budget,
+    )
+    c2, _, _ = make_collector(
+        tmp_path / "r2", client, monkeypatch,
+        platform=Platform.EUN1, cluster_budget=shared_cluster_budget,
+    )
+
+    async def scenario() -> None:
+        await c1.cluster_budget.acquire(2)  # EUW1 sature le budget cluster partagé
+        start = time.monotonic()
+        await c2.cluster_budget.acquire(1)  # EUN1 doit attendre (même hôte)
+        elapsed = time.monotonic() - start
+        assert elapsed >= 0.2, f"budget cluster non partagé ({elapsed:.3f}s)"
+
+    asyncio.run(scenario())
 
 
 # ---------------------------------------------------------------------------

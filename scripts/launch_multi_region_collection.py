@@ -1,11 +1,18 @@
 """Lance la collecte multi-région from zero (toutes les plateformes en parallèle).
 
-Exploite l'indépendance des buckets de rate limit Riot par région (vérifié
-empiriquement) : une tâche asyncio par plateforme, chacune avec son client,
-son budget de requêtes à fenêtre glissante (calibré sous la limite app
-100 req/2 min de la clé dev) et son checkpoint ``checkpoint_region_*.json``.
-Le store SQLite et le ContextWriter sont partagés (méthodes synchrones →
-atomiques sous asyncio).
+Exploite l'indépendance des buckets de rate limit Riot PAR HÔTE de routing
+(vérifié empiriquement par rafales concurrentes) : 16 hôtes plateforme
+(League-V4, Mastery-V4) indépendants + 4 hôtes cluster (Match-V5) indépendants
+entre eux mais partagés par les plateformes du cluster. D'où l'architecture :
+
+- UN client HTTP unique partagé : ses limiters instantanés sont par hôte
+  (clé = host de l'URL), donc corrects pour toutes les régions à la fois ;
+- des budgets à fenêtre glissante PAR HÔTE partagés : un par plateforme
+  (rangs/masteries/ladder) et un par cluster (IDs + détails de matchs),
+  calibrés sous la limite app 100 req/2 min pour éviter le churn de 429 ;
+- une tâche asyncio par plateforme avec son checkpoint dédié
+  (checkpoint_region_*.json) ; store SQLite et ContextWriter partagés
+  (méthodes synchrones → atomiques sous asyncio).
 
 Chaque match est traité en passe ATOMIQUE : JSON brut sauvegardé + rangs +
 masteries des 10 joueurs + contextes parquet générés immédiatement. Pas de
@@ -40,7 +47,7 @@ from src.data_collection.collect_region import (  # noqa: E402
 )
 from src.data_collection.enrich_players import ContextWriter  # noqa: E402
 from src.data_collection.enrichment_store import EnrichmentStore  # noqa: E402
-from src.data_collection.riot_client import Platform  # noqa: E402
+from src.data_collection.riot_client import PLATFORM_TO_CLUSTER, Platform  # noqa: E402
 from src.data_collection.riot_client_async import AsyncRiotAPIClient  # noqa: E402
 from src.utils.job_registry import track_job  # noqa: E402
 
@@ -74,13 +81,16 @@ class ProgressAggregator:
 
 async def run_region(
     platform: Platform,
+    client: AsyncRiotAPIClient,
+    platform_budget: SlidingWindowBudget,
+    cluster_budget: SlidingWindowBudget,
     args: argparse.Namespace,
     store: EnrichmentStore,
     writer: ContextWriter,
     aggregator: ProgressAggregator,
     job,
 ) -> dict:
-    """Une région : client dédié + budget dédié + checkpoint dédié."""
+    """Une région : collecteur dédié, client et budgets PAR HÔTE partagés."""
 
     def on_progress(platform_value: str, total: int) -> None:
         progress, overall = aggregator.update(platform_value, total)
@@ -90,28 +100,25 @@ async def run_region(
             f"(objectif {aggregator.target_per_region * aggregator.nb_regions})",
         )
 
-    budget = SlidingWindowBudget(args.req_per_window, args.window_seconds)
-    async with AsyncRiotAPIClient(
-        platform=platform, max_concurrent=args.max_concurrent_per_region
-    ) as client:
-        collector = RegionCollector(
-            client,
-            platform,
-            store,
-            writer,
-            budget,
-            queue_ids={args.queue},
-            matches_per_summoner=args.matches_per_summoner,
-            summoner_batch_size=args.summoner_batch_size,
-            match_batch_size=args.match_batch_size,
-            enrich_batch_size=args.enrich_batch_size,
-            max_queue_size=args.max_queue_size,
-            progress_callback=on_progress,
-        )
-        seeds = await collector.seed_from_ladder(
-            args.seed_tier, args.seed_division, args.seed_pages
-        )
-        return await collector.run(seeds, args.max_matches_per_region)
+    collector = RegionCollector(
+        client,
+        platform,
+        store,
+        writer,
+        platform_budget,
+        cluster_budget,
+        queue_ids={args.queue},
+        matches_per_summoner=args.matches_per_summoner,
+        summoner_batch_size=args.summoner_batch_size,
+        match_batch_size=args.match_batch_size,
+        enrich_batch_size=args.enrich_batch_size,
+        max_queue_size=args.max_queue_size,
+        progress_callback=on_progress,
+    )
+    seeds = await collector.seed_from_ladder(
+        args.seed_tier, args.seed_division, args.seed_pages
+    )
+    return await collector.run(seeds, args.max_matches_per_region)
 
 
 async def async_main(args: argparse.Namespace, job) -> None:
@@ -129,13 +136,44 @@ async def async_main(args: argparse.Namespace, job) -> None:
     aggregator = ProgressAggregator(args.max_matches_per_region, len(platforms))
     job.set_progress(0.01, f"Multi-région : {len(platforms)} plateformes en parallèle")
 
+    # Budgets PAR HÔTE partagés : un par plateforme (endpoints plateforme) et
+    # un par cluster régional (Match-V5), partagé entre les plateformes du
+    # cluster. Le client unique a ses limiters instantanés par hôte.
+    platform_budgets = {
+        p.value: SlidingWindowBudget(args.req_per_window, args.window_seconds)
+        for p in platforms
+    }
+    cluster_budgets: dict[str, SlidingWindowBudget] = {}
+    for p in platforms:
+        cluster = PLATFORM_TO_CLUSTER[p].value
+        if cluster not in cluster_budgets:
+            cluster_budgets[cluster] = SlidingWindowBudget(
+                args.req_per_window, args.window_seconds
+            )
+
     with EnrichmentStore(STORE_DB_FILE) as store:
         writer = ContextWriter("parquet")
         try:
-            results = await asyncio.gather(
-                *[run_region(p, args, store, writer, aggregator, job) for p in platforms],
-                return_exceptions=True,
-            )
+            async with AsyncRiotAPIClient(
+                platform=platforms[0], max_concurrent=args.max_concurrent
+            ) as client:
+                results = await asyncio.gather(
+                    *[
+                        run_region(
+                            p,
+                            client,
+                            platform_budgets[p.value],
+                            cluster_budgets[PLATFORM_TO_CLUSTER[p].value],
+                            args,
+                            store,
+                            writer,
+                            aggregator,
+                            job,
+                        )
+                        for p in platforms
+                    ],
+                    return_exceptions=True,
+                )
         finally:
             writer.close()
 
@@ -174,14 +212,19 @@ def main() -> None:
         "--req-per-window",
         type=int,
         default=90,
-        help="Budget de requêtes par région et par fenêtre (défaut 90 < limite 100)",
+        help="Budget de requêtes par HÔTE et par fenêtre (défaut 90 < limite 100)",
     )
     parser.add_argument("--window-seconds", type=float, default=120.0)
     parser.add_argument("--matches-per-summoner", type=int, default=20)
     parser.add_argument("--summoner-batch-size", type=int, default=10)
     parser.add_argument("--match-batch-size", type=int, default=10)
     parser.add_argument("--enrich-batch-size", type=int, default=30)
-    parser.add_argument("--max-concurrent-per-region", type=int, default=10)
+    parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=200,
+        help="Requêtes HTTP concurrentes max (toutes régions, client partagé)",
+    )
     parser.add_argument("--max-queue-size", type=int, default=20000)
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
