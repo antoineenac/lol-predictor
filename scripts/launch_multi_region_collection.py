@@ -34,6 +34,7 @@ import asyncio
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -56,21 +57,33 @@ ALL_PLATFORM_NAMES = [p.name for p in Platform]
 
 
 class ProgressAggregator:
-    """Agrège les totaux par région pour le job registry (thread-safe)."""
+    """Agrège les totaux par région pour le job registry (thread-safe).
+
+    Les émissions vers le registre sont throttlées (PROGRESS_EMIT_INTERVAL)
+    : 14 régions qui appellent set_progress à chaque chunk saturaient les
+    écritures fichier et augmentaient le risque de collision de rename.
+    """
+
+    PROGRESS_EMIT_INTERVAL = 15.0
 
     def __init__(self, target_per_region: int, nb_regions: int):
         self.target_per_region = target_per_region
         self.nb_regions = nb_regions
         self.totals: dict[str, int] = {}
         self._lock = threading.Lock()
+        self._last_emit = 0.0
 
-    def update(self, platform_value: str, total: int) -> tuple[float, int]:
+    def update(self, platform_value: str, total: int) -> tuple[float, int, bool]:
         with self._lock:
             self.totals[platform_value] = total
             overall = sum(self.totals.values())
             target = self.target_per_region * self.nb_regions
             progress = min(1.0, overall / target) if target > 0 else 0.0
-            return progress, overall
+            now = time.monotonic()
+            emit = (now - self._last_emit) >= self.PROGRESS_EMIT_INTERVAL
+            if emit:
+                self._last_emit = now
+            return progress, overall, emit
 
     def snapshot(self) -> tuple[float, int]:
         with self._lock:
@@ -108,7 +121,9 @@ async def run_region(
     """Une région : collecteur dédié, client et budgets PAR HÔTE partagés."""
 
     def on_progress(platform_value: str, total: int) -> None:
-        progress, overall = aggregator.update(platform_value, total)
+        progress, overall, emit = aggregator.update(platform_value, total)
+        if not emit:
+            return
         job.set_progress(
             progress * 0.99,
             f"Multi-région : {overall} matchs complets "

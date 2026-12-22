@@ -18,6 +18,7 @@ Un job « running » sans heartbeat depuis STALE_AFTER_SECONDS est considéré
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import threading
@@ -27,6 +28,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REGISTRY_DIR = PROJECT_ROOT / "runs"
@@ -103,13 +106,36 @@ class JobHandle:
         }
 
     def _write(self) -> None:
-        """Écrit le JSON de façon atomique (fichier tmp + rename)."""
+        """Écrit le JSON de façon atomique (verrou + tmp + rename)."""
         with self._lock:
-            self.data["updated_at"] = _now_iso()
-            self.registry_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            self._write_locked()
+
+    def _write_locked(self) -> None:
+        """Écriture atomique avec retry — le verrou DOIT être tenu.
+
+        Sur Windows, ``os.replace`` échoue avec WinError 5 (Accès refusé)
+        si le fichier cible est ouvert par un autre processus (lecteur
+        dashboard, antivirus, lecture concurrente). Au lieu de faire
+        échouer le job, on réessaie avec backoff puis on dégrade en
+        warning : un heartbeat manqué n'est pas grave, un job tué si.
+        """
+        self.data["updated_at"] = _now_iso()
+        self.registry_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        payload = json.dumps(self.data, ensure_ascii=False, indent=2)
+        for attempt in range(5):
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, self.path)
+                return
+            except OSError as exc:
+                if attempt == 4:
+                    logger.warning(
+                        f"Écriture registre impossible pour {self.path.name} "
+                        f"après 5 essais ({exc}) — mise à jour ignorée"
+                    )
+                    return
+                time.sleep(0.05 * (2**attempt))
 
     def set_progress(self, progress: float, message: str = "") -> None:
         """Met à jour la progression (0..1) et/ou le message du job.
@@ -118,15 +144,17 @@ class JobHandle:
             progress: Progression entre 0 et 1.
             message: Message d'état courant (ex. "match 840/2000").
         """
-        self.data["progress"] = max(0.0, min(1.0, float(progress)))
-        if message:
-            self.data["message"] = message
-        self._write()
+        with self._lock:
+            self.data["progress"] = max(0.0, min(1.0, float(progress)))
+            if message:
+                self.data["message"] = message
+            self._write_locked()
 
     def set_message(self, message: str) -> None:
         """Met à jour uniquement le message d'état."""
-        self.data["message"] = message
-        self._write()
+        with self._lock:
+            self.data["message"] = message
+            self._write_locked()
 
     def _heartbeat_loop(self) -> None:
         """Boucle de heartbeat : rafraîchit updated_at tant que le job tourne."""
@@ -152,11 +180,12 @@ class JobHandle:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
-        self.data["status"] = status
-        self.data["progress"] = 1.0 if status == "done" else self.data["progress"]
-        if message:
-            self.data["message"] = message
-        self._write()
+        with self._lock:
+            self.data["status"] = status
+            self.data["progress"] = 1.0 if status == "done" else self.data["progress"]
+            if message:
+                self.data["message"] = message
+            self._write_locked()
 
 
 @contextmanager

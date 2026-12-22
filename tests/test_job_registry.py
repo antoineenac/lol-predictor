@@ -141,3 +141,68 @@ def test_heartbeat_updates_timestamp(tmp_path: Path) -> None:
         assert (tmp_path / f"{job.job_id}.json").exists()
     finally:
         job.finish("done")
+
+
+def test_write_retry_sur_acces_refuse(tmp_path: Path, monkeypatch) -> None:
+    """Régression WinError 5 : os.replace qui échoue est réessayé, sans crash."""
+    import os
+
+    from src.utils import job_registry
+
+    job = JobHandle("mon.module", "Objectif", registry_dir=tmp_path)
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(5, "Accès refusé")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(job_registry.os, "replace", flaky_replace)
+    job.set_progress(0.5, "test retry")  # ne doit pas lever
+    assert calls["n"] == 3
+    data = json.loads((tmp_path / f"{job.job_id}.json").read_text(encoding="utf-8"))
+    assert data["progress"] == 0.5
+
+
+def test_write_degrade_en_warning_si_toujours_refuse(tmp_path: Path, monkeypatch) -> None:
+    """Si le rename échoue toujours, on dégrade en warning au lieu de tuer le job."""
+    from src.utils import job_registry
+
+    job = JobHandle("mon.module", "Objectif", registry_dir=tmp_path)
+
+    def always_fail(src, dst):
+        raise PermissionError(5, "Accès refusé")
+
+    monkeypatch.setattr(job_registry.os, "replace", always_fail)
+    job.set_progress(0.3, "test soft-fail")  # ne doit PAS lever
+    job.set_message("encore un")  # ne doit PAS lever
+
+
+def test_set_progress_concurrent_threads(tmp_path: Path) -> None:
+    """Des set_progress concurrents (14 tâches région + heartbeat) ne cassent pas."""
+    import threading
+
+    job = JobHandle("mon.module", "Objectif", registry_dir=tmp_path)
+    job.start()
+    errors = []
+
+    def hammer(n: int) -> None:
+        try:
+            for i in range(30):
+                job.set_progress(i / 30.0, f"thread {n} step {i}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=hammer, args=(n,)) for n in range(8)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        job.finish("done")
+    assert errors == []
+    data = json.loads((tmp_path / f"{job.job_id}.json").read_text(encoding="utf-8"))
+    assert data["status"] == "done"
