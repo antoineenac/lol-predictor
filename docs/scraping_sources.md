@@ -86,6 +86,20 @@
 
 ---
 
+## Source 7 : Dumps mensuels Arctic Shift (BitTorrent) — ajouté le 2026-12-22
+
+| # | Détail |
+|---|--------|
+| **URL** | Dumps mensuels publics d'Arctic Shift sur **Academic Torrents** (liens dans `download_links.md` du repo `ArthurHeitmann/arctic_shift` et page Releases). 32 mois mappés dans `fetch_dump.py` (`KNOWN_DUMPS`), de 2024-04 à 2026-11. Dump 2026-11 : `https://academictorrents.com/details/829bcf9103f6453b9990da01ca48319c79b8c5af` |
+| **Contenu** | **Tout Reddit** du mois en JSONL compressé zstandard : `RC_AAAA-MM.zst` (commentaires) + `RS_AAAA-MM.zst` (posts). Le filtrage sur les 8 subreddits LoL ciblés est fait localement en streaming |
+| **Volume** | ~72 Go/mois compressé (RC ~55 Go + RS ~17 Go). Yield mesuré sur 2026-11 : RS (posts) = 40,4M lignes lues → **2 414 docs matchés / 2 222 écrits** (~0,4M tokens, dédup cross-source a écarté 192 doublons) ; RC (commentaires) = gros du volume, filtrage en cours au moment de la rédaction |
+| **Format** | Fichiers `.zst` dans `data/dumps/<mois>/` (**gitignoré**) ; les documents filtrés rejoignent les `data/text/reddit_<sub>.txt` existants au format `<<<DOC>>>` avec sidecar `.seen` partagé → **dédup cross-source API/dump garantie** (même format de document, mêmes filtres : min_score=2, min_length=100, bots, [deleted]) |
+| **Script** | `src/data_collection/fetch_dump.py` (téléchargement BitTorrent via libtorrent, RS priorisé puis RC, `track_job`) + `src/data_collection/filter_dump.py` (streaming zstd→JSONL via zstandard/orjson, checkpoint/reprise `<fichier>.filter_checkpoint.json`, `track_job`) |
+| **Usage** | Corpus **DAPT**. Source de secours pendant la panne de l'API Arctic Shift (issue #99 : Reddit bloque l'ingestion, sans ETA de rétablissement). Les checkpoints de l'API ne sont PAS avancés (un dump ne couvre qu'un mois ; la dédup `.seen` absorbe les chevauchements au rétablissement) |
+| **Relance** | `python -m src.data_collection.fetch_dump --month 2026-11` puis `python -m src.data_collection.filter_dump --month 2026-11` (reprise automatique sur incident ; `--no-resume` pour re-parser, `--dry-run` pour compter sans écrire) |
+
+---
+
 ## Format de stockage global
 
 - `data/text/*.txt` (dossier **gitignoré**)
@@ -120,3 +134,9 @@ Reddit (leagueoflegends 56,8M + summonerschool 16,9M) + lore wiki (1,82M,
 Source 6) + patch notes (1,86M, Source 5) + wiki/Data Dragon. API Arctic Shift
 toujours en panne (HTTP 500) depuis le 2026-12-21 ~18:48 (~19 h) ; le scraper
 Reddit réessaie toutes les heures en automatique.
+**État au 2026-12-22 22:07** : **333,3 MB / 78,4M tokens réels (78,4 %)** —
+premier apport du pipeline **dumps (Source 7)** : dump 2026-11 téléchargé par
+BitTorrent (~72 Go), posts (RS) filtrés → +2 222 docs (~0,4M tokens, dont
+premiers documents pour r/urf et r/TopLane) ; commentaires (RC) en cours de
+téléchargement/filtrage. L'API reste en panne (confirmé externe : issue #99,
+« Reddit started blocking something », sans ETA).
