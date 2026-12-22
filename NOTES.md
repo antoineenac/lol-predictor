@@ -24,6 +24,8 @@ est la cible figée (1B en stretch goal, coût compute ~plusieurs jours).
 | wiki_champions.txt | 1.88M | Ancienne version Fandom : boilerplate + doublons (672 lignes/364 uniques). À régénérer avec le nouveau scraper (wiki officiel) |
 | wiki_spells_detailed.txt | 0.37M | Data Dragon, propre |
 | patchnotes_wiki.txt | 1.86M | **NOUVEAU 2026-12-21** — 426 patch notes du wiki officiel (V0.8 beta 2011 → V26.x), source indépendante d'Arctic Shift |
+| wiki_universe.txt | 1.82M | **NOUVEAU 2026-12-22** — 1 811 pages de lore Runeterra (régions, factions, champions) via prefix:Universe: |
+| wiki_lore.txt + catégories | ~0.2M | **NOUVEAU 2026-12-22** — Category:Lore/Runes/Items/Monsters/Spells/LoL (+131 docs dans les fichiers thématiques) |
 | wiki_mechanics.txt | 0.25M | Ancienne version Fandom |
 | items_data_dragon.txt | 88K | |
 | wiki_monsters.txt | 84K | |

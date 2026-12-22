@@ -72,6 +72,18 @@
 | **Usage** | Corpus **DAPT**. Source **indépendante d'Arctic Shift** — lancée pendant la panne HTTP 530 de l'API Reddit (2026-12-21) pour maintenir la croissance du corpus |
 | **Relance** | `python -m src.data_collection.scrape_patchnotes --delay 0.5` (dédup automatique : un re-run n'ajoute que les nouveaux patchs) |
 
+## Source 6 : Lore & catégories du wiki officiel (ajouté le 2026-12-22)
+
+| # | Détail |
+|---|--------|
+| **URL** | `https://wiki.leagueoflegends.com/api.php` — énumération `list=search&srsearch=prefix:Universe:` (~2 150 hits) et `list=categorymembers` (avec `cmtype=page` pour exclure fichiers/sous-catégories), puis `prop=extracts` une page à la fois |
+| **Contenu** | Lore de Runeterra : régions (Noxus, Demacia, Ionia, Shurima…), factions, champions (`Universe:Gangplank`, `Universe:Kayle`…), cosmologie ; + pages de catégories Lore, Runes, Items, Monsters, Summoner spells, League of Legends |
+| **Volume** | **1 942 nouveaux documents / ~9,1 MB / ~2,0M tokens** (run du 2026-12-22 13:14→13:51, zéro erreur) : `wiki_universe.txt` 8,13 MB / 1 811 docs / **1,82M tokens** · `wiki_lore.txt` 25 docs / 13,7K tok · `wiki_mechanics.txt` +76 docs (105 total / 176,5K tok) · `wiki_spells.txt` +24 docs (35 total / 10,2K tok) · runes/items/monsters : compléments mineurs (dédup `.seen` a filtré les pages déjà collectées par DEEP_PAGES) |
+| **Format** | `.txt`, documents `<<<DOC>>>` + sidecar `.seen` ; écrits dans les fichiers thématiques existants quand ils existent (dédup intra-fichier) |
+| **Script** | `src/data_collection/scrape_wiki_extra.py` (driver à groupes) + méthodes `list_category_members` / `search_prefix` / `scrape_titles` ajoutées à `LoLWikiScraper` (`scrape_lol.py`) ; circuit breaker, `track_job` |
+| **Usage** | Corpus **DAPT**. Lancé pendant la panne Arctic Shift (HTTP 500/530) pour maintenir la croissance sur une source fiable |
+| **Relance** | `python -m src.data_collection.scrape_wiki_extra --delay 0.4` (dédup automatique) ; `--groups universe,lore` pour un sous-ensemble |
+
 ---
 
 ## Format de stockage global
@@ -103,8 +115,8 @@ de matchs (`data/processed/jev_dataset.jsonl`), **pas** du scraping.
 plus que Reddit + wiki officiel + Data Dragon (~19M tokens au moment de
 l'archivage, en croissance rapide). Les archives (`_archive_fandom/`,
 `_archive_esports/`) sont hors corpus et hors comptage.
-**État au 2026-12-21 22:06** : **323 MB / 76,1M tokens réels (76,1 %)** —
-Reddit (leagueoflegends 56,8M + summonerschool 16,9M) + patch notes wiki
-(1,86M, Source 5) + wiki/Data Dragon. API Arctic Shift en panne (HTTP 530)
-depuis le 2026-12-21 ~18:48 ; le scraper Reddit réessaie toutes les heures
-en automatique.
+**État au 2026-12-22 13:54** : **331,6 MB / 78,0M tokens réels (78,0 %)** —
+Reddit (leagueoflegends 56,8M + summonerschool 16,9M) + lore wiki (1,82M,
+Source 6) + patch notes (1,86M, Source 5) + wiki/Data Dragon. API Arctic Shift
+toujours en panne (HTTP 500) depuis le 2026-12-21 ~18:48 (~19 h) ; le scraper
+Reddit réessaie toutes les heures en automatique.
