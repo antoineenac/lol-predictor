@@ -26,6 +26,7 @@ data/raw/
 data/processed/
 data/external/
 data/text/
+data/dumps/
 *.parquet
 *.csv
 *.json
