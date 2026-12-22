@@ -359,6 +359,114 @@ class LoLWikiScraper(_BaseScraper):
         """Texte brut d'une page wiki (redirects résolus)."""
         return self.get_pages_extracts([title]).get(title)
 
+    # ------------------------------------------------------------------
+    # Énumération générique (catégories, préfixes de titre)
+    # ------------------------------------------------------------------
+
+    def list_category_members(self, category: str) -> list[str]:
+        """Pages d'une catégorie (pagination ``cmcontinue``).
+
+        ``cmtype=page`` exclut automatiquement les sous-catégories et les
+        fichiers (images) — utile pour les catégories polluées comme Esports.
+        """
+        titles: list[str] = []
+        cont: dict = {}
+        while True:
+            params = {
+                "action": "query",
+                "list": "categorymembers",
+                "cmtitle": category,
+                "cmlimit": "500",
+                "cmtype": "page",
+                "format": "json",
+            }
+            params.update(cont)
+            data = self._get_json(self.API_URL, params)
+            titles += [m["title"] for m in data.get("query", {}).get("categorymembers", [])]
+            if "continue" in data:
+                cont = data["continue"]
+                time.sleep(self.delay)
+            else:
+                break
+        return titles
+
+    def search_prefix(self, prefix: str, namespace: int = 0) -> list[str]:
+        """Pages dont le titre commence par ``prefix`` (via ``list=search``)."""
+        titles: list[str] = []
+        offset = 0
+        while True:
+            params = {
+                "action": "query",
+                "list": "search",
+                "srsearch": f"prefix:{prefix}",
+                "srnamespace": namespace,
+                "srlimit": "500",
+                "sroffset": offset,
+                "format": "json",
+            }
+            data = self._get_json(self.API_URL, params)
+            query = data.get("query", {})
+            batch = [s["title"] for s in query.get("search", [])]
+            titles += batch
+            total = query.get("searchinfo", {}).get("totalhits", 0)
+            if not batch or len(titles) >= total:
+                break
+            offset += len(batch)
+            time.sleep(self.delay)
+        return titles
+
+    def scrape_titles(
+        self,
+        titles: list[str],
+        output_file: Path,
+        min_length: int = 200,
+        job=None,
+        label: str = "",
+        max_consecutive_failures: int = 10,
+    ) -> int:
+        """Scrape une liste de titres (extracts un par un) avec dédup et circuit breaker.
+
+        Returns:
+            Nombre de nouveaux documents écrits.
+        """
+        output_file = Path(output_file)
+        logger.info(f"{label or output_file.name}: {len(titles)} pages candidates")
+        total = 0
+        texts: list[str] = []
+        fail_streak = 0
+        for i, title in enumerate(titles):
+            try:
+                # get_pages_extracts résout les redirects : la clé peut différer
+                # du titre demandé → on prend le premier extract retourné.
+                extracts = self.get_pages_extracts([title])
+                extract = next(iter(extracts.values()), None)
+                fail_streak = 0
+            except (ScrapeError, requests.RequestException) as e:
+                fail_streak += 1
+                logger.warning(f"Erreur {title} ({fail_streak} consécutives): {e}")
+                if fail_streak >= max_consecutive_failures:
+                    logger.error("Circuit breaker : trop d'erreurs consécutives, abandon")
+                    break
+                time.sleep(self.delay)
+                continue
+
+            if extract and len(extract) >= min_length:
+                texts.append(extract)
+            if len(texts) >= 50:
+                total += save_text(texts, output_file, min_length=min_length)
+                texts = []
+                logger.info(f"  [{i + 1}/{len(titles)}] {title} — {total} docs écrits")
+            if job is not None:
+                job.set_progress((i + 1) / max(len(titles), 1), f"{label} {title} ({i + 1}/{len(titles)})")
+            time.sleep(self.delay)
+
+        if texts:
+            total += save_text(texts, output_file, min_length=min_length)
+        if job is not None:
+            job.set_progress(1.0, f"{label}: {total} docs écrits")
+        logger.info(f"{label or output_file.name}: {total} nouveaux documents")
+        return total
+
     def scrape_champions(self, limit: int = 50, output_file: Path | None = None) -> int:
         """Scrape les pages de champions (texte brut, dédupliqué)."""
         output_file = Path(output_file) if output_file else (TEXT_DIR / "wiki_champions.txt")
