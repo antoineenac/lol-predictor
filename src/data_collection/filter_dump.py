@@ -233,6 +233,25 @@ def filter_dump_file(
             completed = False
             break  # avant incrément : la ligne n'est ni comptée ni parsée
         stats["lines_read"] += 1
+
+        # Log de progression en tête de boucle : doit s'exécuter pour CHAQUE
+        # ligne (placé après les `continue`, il ne se déclencherait jamais,
+        # la majorité des lignes étant hors subreddits ciblés).
+        if stats["lines_read"] % LOG_EVERY_LINES == 0:
+            elapsed = time.time() - start
+            rate = (stats["lines_read"] - resume_from) / elapsed if elapsed > 0 else 0
+            progress = bytes_read / file_size if file_size else 0
+            logger.info(
+                f"{stats['lines_read']:,} lignes ({progress * 100:.1f}% du fichier) | "
+                f"{rate:,.0f} lignes/s | matchés: {stats['matched']:,} | "
+                f"écrits: {stats['written']:,}"
+            )
+            if job is not None:
+                job.set_progress(
+                    progress,
+                    f"{path.name}: {progress * 100:.0f}% — {stats['matched']:,} docs matchés",
+                )
+
         if stats["lines_read"] <= resume_from:
             continue  # déjà traité avant l'incident — saut sans parsing
         line = line.strip()
@@ -265,21 +284,6 @@ def filter_dump_file(
         if len(buffers[canonical]) >= flush_every:
             for sub, n in flush().items():
                 stats["per_sub"][sub]["written"] += n
-
-        if stats["lines_read"] % LOG_EVERY_LINES == 0:
-            elapsed = time.time() - start
-            rate = (stats["lines_read"] - resume_from) / elapsed if elapsed > 0 else 0
-            progress = bytes_read / file_size if file_size else 0
-            logger.info(
-                f"{stats['lines_read']:,} lignes ({progress * 100:.1f}% du fichier) | "
-                f"{rate:,.0f} lignes/s | matchés: {stats['matched']:,} | "
-                f"écrits: {stats['written']:,}"
-            )
-            if job is not None:
-                job.set_progress(
-                    progress,
-                    f"{path.name}: {progress * 100:.0f}% — {stats['matched']:,} docs matchés",
-                )
 
     for sub, n in flush().items():
         stats["per_sub"][sub]["written"] += n
