@@ -11,6 +11,7 @@ import zstandard as zstd
 from src.data_collection.corpus import DOC_DELIM, split_corpus_docs
 from src.data_collection.filter_dump import (
     build_document,
+    build_subreddit_prefilter,
     filter_dump_file,
     find_month_files,
 )
@@ -256,6 +257,42 @@ class TestFilterDumpFile:
         assert stats["matched"] == 1
         assert (tmp_path / "out" / "reddit_aram.txt").exists()
         assert not (tmp_path / "out" / "reddit_lol.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# build_subreddit_prefilter / option --prefilter
+# ---------------------------------------------------------------------------
+
+
+class TestPrefilter:
+    def test_regex_casse_et_espaces(self):
+        pat = build_subreddit_prefilter(["lol", "leagueoflegends"])
+        assert pat.search(b'{"subreddit":"lol","body":"x"}')
+        assert pat.search(b'{"subreddit": "LeagueOfLegends", "body": "x"}')  # espaces + casse
+        assert pat.search(b'{"body":"y","subreddit":"LOL"}')  # champ plus loin
+        assert not pat.search(b'{"subreddit":"AskReddit","body":"x"}')
+        assert not pat.search(b'{"subreddit":"lolesports","body":"x"}')  # pas de faux positif
+
+    def test_prefilter_memes_resultats(self, tmp_path):
+        """Avec ou sans pré-filtre : mêmes documents matchés/écrits."""
+        lines = [
+            _comment("lol", LONG_BODY),
+            _comment("AskReddit", LONG_BODY),
+            _comment("LeagueOfLegends", LONG_BODY + " v2"),
+            _post("aram", "Titre", LONG_TEXT),
+            b"ligne invalide",
+        ]
+        dump = _write_zst(tmp_path / "RC_test.zst", lines)
+        out1, out2 = tmp_path / "out1", tmp_path / "out2"
+        s1 = filter_dump_file(dump, output_dir=out1)
+        # resume=False : sinon le checkpoint « done » du 1er run court-circuite le 2e
+        s2 = filter_dump_file(dump, output_dir=out2, prefilter=True, resume=False)
+        assert s1["matched"] == s2["matched"] == 3
+        assert s1["written"] == s2["written"] == 3
+        for name in ("reddit_lol.txt", "reddit_leagueoflegends.txt", "reddit_aram.txt"):
+            assert (out1 / name).read_text(encoding="utf-8") == (out2 / name).read_text(
+                encoding="utf-8"
+            )
 
 
 # ---------------------------------------------------------------------------

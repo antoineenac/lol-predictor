@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -64,6 +65,20 @@ DUMP_DIR = PROJECT_ROOT / "data" / "dumps"
 CANONICAL_SUBS = {s.lower(): s for s in SUBREDDITS}
 
 LOG_EVERY_LINES = 2_000_000
+
+
+def build_subreddit_prefilter(subreddits: list[str]) -> "re.Pattern[bytes]":
+    """Regex bytes qui ne matche que les lignes des subreddits ciblés.
+
+    Pré-filtre optionnel (``--prefilter``) : évite le parse JSON complet pour
+    ~99,99 % des lignes d'un dump global. Les candidats restent re-validés par
+    le parse JSON complet (autorité), donc seuls des faux positifs sont
+    possibles (sans conséquence) ; les faux négatifs sont exclus par construction
+    si le format du dump est ``"subreddit":"<nom>"`` (validé sur RS 2026-11 :
+    matchés identiques avec/sans pré-filtre).
+    """
+    names = "|".join(re.escape(s.lower()) for s in subreddits)
+    return re.compile(rb'"subreddit":\s*"(?:' + names.encode() + rb')"', re.I)
 
 
 def _checkpoint_path_for(path: Path) -> Path:
@@ -141,6 +156,7 @@ def filter_dump_file(
     dry_run: bool = False,
     output_dir: Path = TEXT_DIR,
     resume: bool = True,
+    prefilter: bool = False,
     job=None,
 ) -> dict:
     """Filtre un fichier dump .zst sur les subreddits ciblés.
@@ -159,6 +175,9 @@ def filter_dump_file(
     """
     path = Path(path)
     subs = {s.lower(): s for s in (subreddits or SUBREDDITS)}
+    prefilter_re = build_subreddit_prefilter(list(subs.values())) if prefilter else None
+    if prefilter_re is not None:
+        logger.info("Pré-filtre regex activé (parse JSON réservé aux candidats)")
     stats: dict = {
         "file": str(path),
         "lines_read": 0,
@@ -257,6 +276,8 @@ def filter_dump_file(
         line = line.strip()
         if not line:
             continue
+        if prefilter_re is not None and not prefilter_re.search(line):
+            continue  # hors subreddits ciblés — évite le parse JSON
         try:
             obj = json_lib.loads(line)
         except Exception:  # noqa: BLE001 - ligne corrompue dans un dump massif
@@ -324,6 +345,11 @@ def main() -> None:
     parser.add_argument(
         "--no-resume", action="store_true", help="Ignorer le checkpoint de reprise existant"
     )
+    parser.add_argument(
+        "--prefilter",
+        action="store_true",
+        help="Pré-filtre regex sur le champ subreddit avant parse JSON (~+40%% débit)",
+    )
     parser.add_argument("--output-dir", type=str, default=str(TEXT_DIR), help="Dossier corpus")
     args = parser.parse_args()
 
@@ -353,6 +379,7 @@ def main() -> None:
                 dry_run=args.dry_run,
                 output_dir=Path(args.output_dir),
                 resume=not args.no_resume,
+                prefilter=args.prefilter,
                 job=job,
             )
 
