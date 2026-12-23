@@ -68,13 +68,17 @@ def compute_champion_winrates(
     tous les matchs antérieurs à T où c était joué. Si moins de `min_games`
     matchs antérieurs, on retourne NaN (l'imputation sera faite au pipeline).
 
+    Implémentation O(n) : les matchs sont triés par timestamp et traités par
+    batch de même timestamp — les compteurs courants ne contiennent que les
+    matchs strictement antérieurs (les matchs de même timestamp ne se voient
+    pas, comme le filtre `ts < current_ts` de la version de référence).
+    Équivalence vérifiée par test de régression sur fixture avec timestamps
+    dupliqués.
+
     Returns:
         DataFrame avec une colonne de winrate par slot (blue_top_champion_winrate, etc.)
     """
-    df = matches.sort_values("game_creation_timestamp").reset_index(drop=True)
-
-    # Historique : champion_id -> liste de (timestamp, win)
-    champ_history: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    df = matches.sort_values("game_creation_timestamp", kind="stable").reset_index(drop=True)
 
     slot_cols = [
         f"{side}_{role}_champion_id"
@@ -82,32 +86,42 @@ def compute_champion_winrates(
         for role in ("top", "jungle", "middle", "bottom", "utility")
     ]
 
+    # champion_id -> [games, wins] (matchs strictement antérieurs au batch courant)
+    champ_stats: dict[int, list[int]] = defaultdict(lambda: [0, 0])
     winrate_records = []
+    pending: list[tuple[int, int]] = []
+    current_ts = None
+
+    def flush_pending() -> None:
+        for champ_id, won in pending:
+            st = champ_stats[champ_id]
+            st[0] += 1
+            st[1] += won
+        pending.clear()
+
     for row in df.itertuples(index=False):
-        current_ts = row.game_creation_timestamp
+        ts = row.game_creation_timestamp
+        if current_ts is None:
+            current_ts = ts
+        elif ts != current_ts:
+            flush_pending()
+            current_ts = ts
         blue_win = row.blue_win
         record = {"match_id": row.match_id}
 
         for slot in slot_cols:
             champ_id = getattr(row, slot)
+            games, wins = champ_stats[champ_id]
+            record[slot.replace("_champion_id", "_champion_winrate")] = (
+                wins / games if games >= min_games else None
+            )
+            record[slot.replace("_champion_id", "_champion_games")] = games
             side = slot.split("_")[0]
-            past = [w for ts, w in champ_history[champ_id] if ts < current_ts]
-            col_name = slot.replace("_champion_id", "_champion_winrate")
-            if len(past) >= min_games:
-                record[col_name] = sum(past) / len(past)
-            else:
-                record[col_name] = None
-            record[slot.replace("_champion_id", "_champion_games")] = len(past)
+            pending.append((champ_id, blue_win if side == "blue" else 1 - blue_win))
 
         winrate_records.append(record)
 
-        # Met à jour l'historique APRÈS (leakage-free)
-        for slot in slot_cols:
-            champ_id = getattr(row, slot)
-            side = slot.split("_")[0]
-            won = blue_win if side == "blue" else 1 - blue_win
-            champ_history[champ_id].append((current_ts, won))
-
+    flush_pending()
     winrates_df = pd.DataFrame(winrate_records)
     coverage = winrates_df.filter(like="_champion_winrate").notna().mean().mean()
     logger.info(f"Winrates champions calculés — couverture: {coverage:.1%} des slots")
@@ -147,16 +161,35 @@ def compute_matchup_winrates(
     (imputation neutre a 0.5 faite par le pipeline).
 
     Un matchup_winrate eleve (ex: 0.70 avec 10 games) indique un counterpick.
+
+    Implémentation O(n) : batch par timestamp + compteurs courants, sémantique
+    identique à la version de référence (matchs de même timestamp exclus par
+    le filtre strict ts < current_ts). Équivalence vérifiée par test.
     """
-    df = matches.sort_values("game_creation_timestamp").reset_index(drop=True)
+    df = matches.sort_values("game_creation_timestamp", kind="stable").reset_index(drop=True)
 
     roles = ("top", "jungle", "middle", "bottom", "utility")
-    # Historique : (champion_id, opponent_id) -> liste de (timestamp, win du champion)
-    matchup_history: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+    # (champion_id, opponent_id) -> [games, wins du champion] (ts strictement antérieurs)
+    matchup_stats: dict[tuple[int, int], list[int]] = defaultdict(lambda: [0, 0])
 
     records = []
+    pending: list[tuple[int, int, int]] = []
+    current_ts = None
+
+    def flush_pending() -> None:
+        for a, b, won in pending:
+            st = matchup_stats[(a, b)]
+            st[0] += 1
+            st[1] += won
+        pending.clear()
+
     for row in df.itertuples(index=False):
-        current_ts = row.game_creation_timestamp
+        ts = row.game_creation_timestamp
+        if current_ts is None:
+            current_ts = ts
+        elif ts != current_ts:
+            flush_pending()
+            current_ts = ts
         blue_win = row.blue_win
         record = {"match_id": row.match_id}
 
@@ -167,32 +200,22 @@ def compute_matchup_winrates(
                 continue
             blue_champ, red_champ = int(blue_champ), int(red_champ)
 
-            # Winrate du champion blue contre le champion red
-            past_blue = [w for ts, w in matchup_history[(blue_champ, red_champ)] if ts < current_ts]
-            # Winrate du champion red contre le champion blue
-            past_red = [w for ts, w in matchup_history[(red_champ, blue_champ)] if ts < current_ts]
-
+            games_b, wins_b = matchup_stats[(blue_champ, red_champ)]
+            games_r, wins_r = matchup_stats[(red_champ, blue_champ)]
             record[f"blue_{role}_matchup_winrate"] = (
-                sum(past_blue) / len(past_blue) if len(past_blue) >= min_games else None
+                wins_b / games_b if games_b >= min_games else None
             )
             record[f"red_{role}_matchup_winrate"] = (
-                sum(past_red) / len(past_red) if len(past_red) >= min_games else None
+                wins_r / games_r if games_r >= min_games else None
             )
-            record[f"blue_{role}_matchup_games"] = len(past_blue)
-            record[f"red_{role}_matchup_games"] = len(past_red)
+            record[f"blue_{role}_matchup_games"] = games_b
+            record[f"red_{role}_matchup_games"] = games_r
+            pending.append((blue_champ, red_champ, blue_win))
+            pending.append((red_champ, blue_champ, 1 - blue_win))
 
         records.append(record)
 
-        # Met a jour l'historique APRES calcul (leakage-free)
-        for role in roles:
-            blue_champ = getattr(row, f"blue_{role}_champion_id", None)
-            red_champ = getattr(row, f"red_{role}_champion_id", None)
-            if blue_champ is None or red_champ is None or pd.isna(blue_champ) or pd.isna(red_champ):
-                continue
-            blue_champ, red_champ = int(blue_champ), int(red_champ)
-            matchup_history[(blue_champ, red_champ)].append((current_ts, blue_win))
-            matchup_history[(red_champ, blue_champ)].append((current_ts, 1 - blue_win))
-
+    flush_pending()
     matchups_df = pd.DataFrame(records)
     wr_cols = [c for c in matchups_df.columns if c.endswith("_matchup_winrate")]
     if wr_cols:
