@@ -140,11 +140,18 @@ BitTorrent (~72 Go), posts (RS) filtrés → +2 222 docs (~0,4M tokens, dont
 premiers documents pour r/urf et r/TopLane) ; commentaires (RC) en cours de
 téléchargement/filtrage. L'API reste en panne (confirmé externe : issue #99,
 « Reddit started blocking something », sans ETA).
-**État au 2026-12-22 23:01** : **359,4 MB / 84,3M tokens réels (84,3 %)** —
-dump 2026-11 entièrement filtré : RC (commentaires) 319,2M lignes en 34,8 min
-→ 86 679 matchés / 84 936 écrits (+5,9M tokens : leagueoflegends +5,33M,
-lol/aram/lolesports/Meta/urf +1,04M ; summonerschool inchangé car déjà collecté
-via API, dédup cross-source efficace) + RS (+0,4M). Yield mesuré **~6,3M
-tokens/mois de dump** ; pré-filtre regex validé sur RS complet (matchés
-identiques, +34 % de débit) pour les mois suivants. Reste ~15,7M tokens pour
-la cible 100M (~3 mois de dumps).
+**État au 2026-12-23 16:11** : **451,0 MB / 105,6M tokens réels (105,6 %)** —
+🎯 **cible 100M atteinte et dépassée**. Pipeline dumps (Source 7) exécuté le
+2026-12-23 de 11:17 à 16:06 (~4 h 49) : 4 mois filtrés (2026-10, 2026-09,
+2026-08, 2026-07, les plus récents d'abord) via `dump_pipeline.py` —
+téléchargement BitTorrent (~308 Go au total, chaque dump supprimé après
+filtrage validé), filtres RS+RC avec pré-filtre regex, comptage tokens réel
+entre chaque mois, arrêt automatique à la cible. Progression : 84,3M →
+90,5M (2026-10) → 94,8M (2026-09) → 99,3M (2026-08) → **105,6M (2026-07)**.
+Yield par mois : 4,2 à 6,3M tokens. Vérification indépendante par
+`count_tokens` : 105 599 841 tokens confirmés. Répartition finale :
+leagueoflegends 80,5M · summonerschool 16,9M · aram 2,1M · lol 1,2M ·
+lolesports 0,56M · wiki/patchnotes/Data Dragon ~4,4M · urf/Meta/TopLane
+~40K. L'API Arctic Shift reste en panne (HTTP 500) ; le scraper API
+continue ses retries horaires (reprise auto + dédup `.seen` si rétablissement).
+Checkpoints des dumps archivés dans `data/dumps/_checkpoints_archive/`.
