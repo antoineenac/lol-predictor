@@ -90,6 +90,15 @@ def aggregate_team_features(player_features: pd.DataFrame) -> pd.DataFrame:
             # Flags équipe
             record[f"{side}_unranked_count"] = int(team["is_unranked"].sum())
             record[f"{side}_no_history_count"] = int((team["has_history"] == 0).sum())
+            # Couverture des snapshots pré-match (présente si le join temporel
+            # « pre_match » a été appliqué en amont) : fraction des 5 joueurs de
+            # l'équipe dont le rang/mastery provient d'un snapshot strictement
+            # antérieur au match. Utile comme feature (fiabilité du rang) et
+            # pour filtrer le dataset sur les matchs entièrement couverts.
+            if "has_pre_match_snapshot" in team.columns:
+                record[f"{side}_pre_match_coverage"] = float(
+                    team["has_pre_match_snapshot"].mean()
+                )
 
         records.append(record)
 

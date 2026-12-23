@@ -8,6 +8,7 @@ ceux du snapshot de P fetché STRICTEMENT avant le début de M
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from src.feature_engineering.temporal_contexts import apply_pre_match_snapshots
 
@@ -175,3 +176,38 @@ class TestPreMatchSelection:
         out = apply_pre_match_snapshots(df)
         assert len(out) == 0
         assert "has_pre_match_snapshot" in out.columns
+
+
+class TestTeamCoverageAggregation:
+    """La couverture pré-match doit remonter jusqu'au dataset match (par équipe)."""
+
+    def _player_rows(self) -> pd.DataFrame:
+        rows = []
+        # Match M1 : blue 5/5 couverts, red 3/5 couverts
+        for i, (team, pos, cov) in enumerate(
+            [(100, "TOP", 1), (100, "JUNGLE", 1), (100, "MIDDLE", 1), (100, "BOTTOM", 1),
+             (100, "UTILITY", 1), (200, "TOP", 1), (200, "JUNGLE", 1), (200, "MIDDLE", 1),
+             (200, "BOTTOM", 0), (200, "UTILITY", 0)]
+        ):
+            rows.append({
+                "match_id": "M1", "team_id": team, "team_position": pos,
+                "rank_score": 1600.0, "mastery_level": 5, "hist_champion_games": 2,
+                "is_unranked": 0, "has_history": 1, "has_pre_match_snapshot": cov,
+            })
+        return pd.DataFrame(rows)
+
+    def test_pre_match_coverage_column(self) -> None:
+        from src.feature_engineering.pipeline import aggregate_team_features
+
+        out = aggregate_team_features(self._player_rows()).set_index("match_id")
+        assert out.loc["M1", "blue_pre_match_coverage"] == pytest.approx(1.0)
+        assert out.loc["M1", "red_pre_match_coverage"] == pytest.approx(0.6)
+
+    def test_no_coverage_column_without_pre_match_join(self) -> None:
+        """Sans la colonne has_pre_match_snapshot (policy latest), pas de colonne
+        de couverture — rétrocompatibilité."""
+        from src.feature_engineering.pipeline import aggregate_team_features
+
+        df = self._player_rows().drop(columns=["has_pre_match_snapshot"])
+        out = aggregate_team_features(df)
+        assert "blue_pre_match_coverage" not in out.columns

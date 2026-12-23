@@ -75,6 +75,7 @@ def build_jev_dataset(
     output_name: str | None = None,
     job=None,
     snapshot_policy: str = "pre_match",
+    min_pre_match_coverage: float | None = None,
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin."""
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
@@ -130,6 +131,30 @@ def build_jev_dataset(
         f"({len(complete_match_ids):,} matchs complets au total)"
     )
 
+    # Filtre optionnel sur la couverture des snapshots pré-match (colonnes
+    # blue/red_pre_match_coverage produites par le pipeline en policy pre_match).
+    # ex: 1.0 = 10/10 joueurs avec snapshot strictement antérieur au match.
+    if min_pre_match_coverage is not None:
+        cov_cols = [
+            c
+            for c in ("blue_pre_match_coverage", "red_pre_match_coverage")
+            if c in dataset.columns
+        ]
+        if not cov_cols:
+            logger.warning(
+                "--min-pre-match-coverage demandé mais colonnes de couverture absentes "
+                "du parquet (pipeline lancé en snapshot_policy=latest ?) — filtre ignoré"
+            )
+        else:
+            # skipna=False : un côté manquant (NaN) fait échouer le filtre
+            coverage = dataset[cov_cols].min(axis=1, skipna=False)
+            before = len(dataset)
+            dataset = dataset[coverage >= min_pre_match_coverage]
+            logger.info(
+                f"Filtre couverture pré-match (>= {min_pre_match_coverage}) : "
+                f"{len(dataset):,}/{before:,} matchs conservés"
+            )
+
     # 4. Tri temporel croissant (le split train/val de finetune.py prend les
     #    15 % derniers → validation sur les matchs les plus récents)
     dataset = dataset.sort_values("game_creation_timestamp").reset_index(drop=True)
@@ -183,6 +208,17 @@ def main() -> None:
             "match ; latest : snapshot au moment de la collecte (comportement historique)"
         ),
     )
+    parser.add_argument(
+        "--min-pre-match-coverage",
+        type=float,
+        default=None,
+        help=(
+            "Ne garder que les matchs dont la couverture de snapshots pré-match "
+            "(fraction de joueurs avec snapshot strictement antérieur, par équipe) "
+            "est >= ce seuil. ex: 1.0 = 10/10, 0.8 = ~8/10. Requiert un parquet "
+            "produit en snapshot_policy=pre_match."
+        ),
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
@@ -202,6 +238,7 @@ def main() -> None:
             output_name=args.output_name,
             job=job,
             snapshot_policy=args.snapshot_policy,
+            min_pre_match_coverage=args.min_pre_match_coverage,
         )
 
 
