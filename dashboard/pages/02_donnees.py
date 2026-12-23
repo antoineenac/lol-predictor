@@ -193,9 +193,10 @@ def main() -> None:
         f"Top plateformes : {regions_txt}. Checkpoints par région : "
         "`data/raw/checkpoint_region_*.json` (collecte multi-région via "
         "`scripts/launch_multi_region_collection.py`). "
-        f"⚠️ Le dataset features ci-dessus ({len(df):,} matchs) est en retard sur la "
-        "collecte brute : relancer `python -m src.feature_engineering.pipeline` pour "
-        "intégrer les nouveaux matchs."
+        f"⚠️ Le dataset features ci-dessus ({len(df):,} matchs) peut être en retard sur "
+        "la collecte brute : **vérifier la page Scripts qu'aucun pipeline n'est déjà en "
+        "cours** avant de relancer `python -m src.feature_engineering.pipeline` "
+        "(ne jamais lancer deux pipelines en parallèle)."
     )
 
     # ------------------------------------------------------------------
