@@ -79,7 +79,19 @@ def build_jev_dataset(
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin."""
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
-    features_path = DATA_PROCESSED / f"match_dataset{suffix}.parquet"
+    # IMPORTANT : exporter depuis match_features_full.parquet (qui contient les
+    # colonnes *_champion_name) et NON match_dataset.parquet (qui les exclut) —
+    # sinon tous les prompts affichent « Inconnu » à la place des noms de
+    # champions (encoder.py retombé sur le défaut). numeric_features exclut déjà
+    # les colonnes *_name, le bloc structuré est donc inchangé.
+    features_path = DATA_PROCESSED / f"match_features_full{suffix}.parquet"
+    if not features_path.exists():
+        fallback = DATA_PROCESSED / f"match_dataset{suffix}.parquet"
+        logger.warning(
+            f"{features_path.name} absent — repli sur {fallback.name} "
+            "(les prompts auront des noms de champions « Inconnu »)"
+        )
+        features_path = fallback
     # Suffixe de sortie aligné sur le filtre : --min-rank MASTER ne doit pas
     # écraser le dataset complet non filtré.
     if output_name is None:
