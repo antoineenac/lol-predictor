@@ -11,6 +11,7 @@ Contenu :
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -41,13 +42,40 @@ def load_training_reports() -> list[dict]:
 
 
 @st.cache_data
-def load_example_prompt() -> str:
-    """Lit le premier prompt réel du dataset JEV (tronqué pour l'affichage)."""
+def load_example_prompt(max_lines: int = 4000) -> tuple[str, int]:
+    """Choisit le meilleur exemple de prompt du dataset JEV (scan scoré).
+
+    Score : pénalise les noms « Inconnu », récompense les rangs variés,
+    les matchups par rôle et les différentielles non nulles.
+
+    Returns:
+        Tuple (prompt, score) — le prompt le mieux scoré parmi les
+        ``max_lines`` premières lignes.
+    """
     if not JSONL.exists():
-        return ""
+        return "", -1
+    tiers = ("Fer", "Bronze", "Argent", "Or", "Platine", "Diamant",
+             "Émeraude", "Master", "Challenger")
+    best_prompt, best_score = "", -10**9
     with open(JSONL, encoding="utf-8") as f:
-        example = json.loads(f.readline())
-    return example.get("input", "")
+        for i, line in enumerate(f):
+            if i >= max_lines:
+                break
+            try:
+                prompt = json.loads(line).get("input", "")
+            except json.JSONDecodeError:
+                continue
+            score = -3 * prompt.count("Inconnu")
+            score += sum(prompt.count(t) for t in tiers)
+            score += prompt.count("winrate champion")
+            m = re.search(r'"blue_matchup_winrate_by_role":\{([^}]*)\}', prompt)
+            if m:
+                score += 2 * m.group(1).count(":")
+            if '"diff_rank_score_mean":0.0' not in prompt:
+                score += 2
+            if score > best_score:
+                best_score, best_prompt = score, prompt
+    return best_prompt, best_score
 
 
 @st.cache_data
@@ -112,9 +140,24 @@ def main() -> None:
         Voici un **vrai prompt** de notre dataset :
         """
     )
-    prompt = load_example_prompt()
+    prompt, score = load_example_prompt()
     if prompt:
         st.code(prompt[:1800] + ("\n…" if len(prompt) > 1800 else ""), language="text")
+        st.caption(
+            f"Exemple sélectionné par score parmi les 4 000 premiers exemples "
+            f"(score {score} : rangs, matchups, différentielles ; les noms « Inconnu » "
+            "sont pénalisés)."
+        )
+        if "Inconnu" in prompt:
+            st.warning(
+                "⚠️ **Bug connu dans l'export du dataset** : les noms de champions "
+                "apparaissent comme « Inconnu » dans TOUS les prompts actuels. Cause : "
+                "`scripts/build_jev_dataset.py` exporte depuis `match_dataset.parquet`, "
+                "dont le pipeline retire les colonnes `*_champion_name` — alors que "
+                "`match_features_full.parquet` les contient. Correctif proposé : exporter "
+                "depuis `match_features_full.parquet` (comme documenté dans "
+                "`docs/jev_guide.md`) et régénérer le JSONL. Signalé à la session data."
+            )
     n_examples = count_jsonl_examples()
     st.caption(
         f"Dataset JEV actuel : **{n_examples:,}** exemples "
