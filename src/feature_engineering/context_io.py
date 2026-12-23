@@ -46,11 +46,19 @@ def load_player_contexts(
     # 1. Parts parquet (format recommandé)
     if parquet_dir.exists():
         parts = sorted(parquet_dir.glob("*.parquet"))
-        if parts:
-            df_parquet = pd.concat((pd.read_parquet(p) for p in parts), ignore_index=True)
+        frames_parquet = []
+        for p in parts:
+            try:
+                frames_parquet.append(pd.read_parquet(p))
+            except Exception as e:
+                # Part en cours d'écriture par la collecte concurrente : on la
+                # ignore, elle sera lue au prochain run.
+                logger.warning(f"Part parquet illisible ignorée {p.name}: {e}")
+        if frames_parquet:
+            df_parquet = pd.concat(frames_parquet, ignore_index=True)
             frames.append(df_parquet)
             logger.info(
-                f"  {len(df_parquet)} contextes lus depuis {len(parts)} parts parquet "
+                f"  {len(df_parquet)} contextes lus depuis {len(frames_parquet)} parts parquet "
                 f"({parquet_dir})"
             )
 

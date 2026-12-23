@@ -19,26 +19,39 @@ ROLES = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]
 
 
 def load_matches(matches_dir: Path) -> pd.DataFrame:
-    """Charge les matchs bruts en DataFrame aplati (une ligne par match)."""
+    """Charge les matchs bruts en DataFrame aplati (une ligne par match).
+
+    Les fichiers illisibles (JSON partiel en cours d'écriture par une collecte
+    concurrente, corruption) sont ignorés avec un warning plutôt que de faire
+    échouer tout le chargement.
+    """
     records = []
+    skipped = 0
     for filepath in sorted(matches_dir.glob("*.json")):
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        info = data["info"]
-        record = {
-            "match_id": data["metadata"]["matchId"],
-            "game_creation_timestamp": info["gameCreation"],
-            "patch_version": ".".join(info.get("gameVersion", "").split(".")[:2]),
-            "queue_id": info.get("queueId", 0),
-            "blue_win": int(info["teams"][0]["win"]),
-        }
-        # Champions par équipe et par rôle
-        for p in info["participants"]:
-            side = "blue" if p["teamId"] == 100 else "red"
-            role = p.get("teamPosition", "").lower()
-            record[f"{side}_{role}_champion_id"] = p["championId"]
-            record[f"{side}_{role}_champion_name"] = p["championName"]
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            info = data["info"]
+            record = {
+                "match_id": data["metadata"]["matchId"],
+                "game_creation_timestamp": info["gameCreation"],
+                "patch_version": ".".join(info.get("gameVersion", "").split(".")[:2]),
+                "queue_id": info.get("queueId", 0),
+                "blue_win": int(info["teams"][0]["win"]),
+            }
+            # Champions par équipe et par rôle
+            for p in info["participants"]:
+                side = "blue" if p["teamId"] == 100 else "red"
+                role = p.get("teamPosition", "").lower()
+                record[f"{side}_{role}_champion_id"] = p["championId"]
+                record[f"{side}_{role}_champion_name"] = p["championName"]
+        except Exception as e:
+            skipped += 1
+            logger.warning(f"Match illisible ignoré {filepath.name}: {e}")
+            continue
         records.append(record)
+    if skipped:
+        logger.warning(f"{skipped} matchs illisibles ignorés")
     df = pd.DataFrame(records)
     logger.info(f"Chargé {len(df)} matchs depuis {matches_dir}")
     return df
