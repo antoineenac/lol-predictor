@@ -248,6 +248,85 @@ def _team_mean(row: pd.Series, prefix: str, suffix: str) -> float:
     return float(np.nanmean(values)) if not all(pd.isna(v) for v in values) else np.nan
 
 
+def build_snapshot_timeline() -> go.Figure:
+    """Construit la timeline pédagogique des snapshots temporels (exemple « Alice »).
+
+    Deux lanes : les matchs joués (haut) et les snapshots rang/maîtrise fetchés
+    (bas). Des flèches relient chaque snapshot au match qu'il alimente — un match
+    n'est nourri que par le snapshot de l'apparition PRÉCÉDENTE du joueur.
+    """
+    blue = "#2563EB"
+    fig = go.Figure()
+
+    matches = [("Match A", 1), ("Match B", 4), ("Match C", 7)]
+    snaps = [("S1", 1.8), ("S2", 4.8), ("S3", 7.8)]
+
+    fig.add_trace(
+        go.Scatter(
+            x=[d for _, d in matches], y=[1] * len(matches), mode="markers+text",
+            marker=dict(symbol="square", size=18, color=blue),
+            text=[m for m, _ in matches], textposition="top center",
+            textfont=dict(size=13, color=blue),
+            name="Matchs", hovertemplate="%{text} — jour %{x}<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[d for _, d in snaps], y=[0] * len(snaps), mode="markers+text",
+            marker=dict(symbol="diamond", size=18, color=ORANGE),
+            text=[s for s, _ in snaps], textposition="bottom center",
+            textfont=dict(size=13, color=ORANGE),
+            name="Snapshots",
+            hovertemplate="%{text} — snapshot rang/maîtrise fetché jour %{x}<extra></extra>",
+        )
+    )
+
+    # Lignes snapshot -> match alimenté (shapes en coordonnées data, robustes)
+    arrows = [
+        (1.8, 0, 4, 1, "S1 → alimente le match B"),
+        (4.8, 0, 7, 1, "S2 → alimente le match C"),
+        (7.8, 0, 9.3, 1, "S3 → prochain match"),
+    ]
+    for x0, y0, x1, y1, label in arrows:
+        fig.add_shape(
+            type="line", x0=x0, y0=y0, x1=x1, y1=y1,
+            line=dict(color=ORANGE, width=2.5),
+        )
+        fig.add_annotation(
+            x=(x0 + x1) / 2, y=(y0 + y1) / 2 + 0.16, text=label, showarrow=False,
+            font=dict(size=11, color=TEXT),
+            bgcolor="rgba(255,255,255,0.85)", borderpad=2,
+        )
+
+    # Match A : aucun snapshot antérieur (offset en pixels, vertical)
+    fig.add_annotation(
+        x=1, y=1, ax=0, ay=75,
+        showarrow=True, arrowhead=2, arrowcolor=RED,
+        text="Match A : aucun snapshot antérieur<br>→ rang/mastery = None, "
+             "<b>has_pre_match_snapshot=0</b> (« non classé »)",
+        font=dict(size=11, color=RED), align="center",
+        bgcolor="rgba(255,255,255,0.85)", borderpad=3,
+    )
+
+    # Labels de lanes
+    fig.add_annotation(x=0.1, y=1.55, text="<b>Matchs joués</b>",
+                       showarrow=False, xanchor="left", font=dict(size=13, color=blue))
+    fig.add_annotation(x=0.1, y=-0.55, text="<b>Snapshots rang/maîtrise (fetchés)</b>",
+                       showarrow=False, xanchor="left", font=dict(size=13, color=ORANGE))
+
+    style_fig(fig, "Snapshots temporels : chaque match est nourri par le snapshot de l'apparition PRÉCÉDENTE")
+    fig.update_layout(
+        xaxis=dict(
+            title="Temps", range=[0, 10],
+            tickmode="array", tickvals=list(range(1, 9)),
+            ticktext=[f"Jour {i}" for i in range(1, 9)],
+        ),
+        yaxis=dict(visible=False, range=[-0.9, 1.9]),
+        height=400, showlegend=False, margin=dict(l=20, r=20, t=70, b=40),
+    )
+    return fig
+
+
 def main() -> None:
     """Rend la page Features."""
     apply_theme()
@@ -285,6 +364,47 @@ def main() -> None:
             "<b>médiane</b> de la colonne. Les ⚠️ de cette page signalent "
             "les valeurs imputées.",
         )
+
+    # ------------------------------------------------------------------
+    st.header("🔭 Zoom pédagogique : les snapshots temporels (rang & maîtrise)")
+    st.markdown(
+        "Mécanisme anti-leakage structurel ajouté le 2026-12-23 "
+        "(`docs/jev_dataset_multiregion.md`, section « Fix structurel ») — "
+        "il répond à un problème que les features historiques ne couvraient pas."
+    )
+    cols = st.columns(2)
+    with cols[0]:
+        card(
+            "❌ Avant : l'anachronisme",
+            "Les API Riot (League-V4, Champion-Mastery-V4) ne retournent que des "
+            "valeurs <b>ACTUELLES</b>. Un contexte fetché aujourd'hui pour un match de "
+            "mai 2025 contient le rang du joueur <b>d'aujourd'hui</b> → anachronisme "
+            "jusqu'à ~19 mois dans les features rank/mastery. L'API ne permettant "
+            "aucun historique rétrospectif, les matchs d'avant le 19/12/2026 ne "
+            "pourront jamais être corrigés rétroactivement.",
+        )
+    with cols[1]:
+        card(
+            "✅ Après : les snapshots temporels (3 piliers)",
+            "1. <b>Horodatage</b> : chaque ligne de contexte porte `fetched_at`.<br/>"
+            "2. <b>Refresh</b> : le collecteur re-fetche le snapshot d'un joueur qui "
+            "réapparaît avec un snapshot périmé (`--snapshot-refresh-days`, défaut 1 jour) "
+            "→ historique de snapshots par joueur.<br/>"
+            "3. <b>Join pré-match strict</b> : pour un match M à l'instant T, les champs "
+            "rang/mastery sont ceux du dernier snapshot fetché <b>strictement avant T</b> "
+            "(même sémantique que les hist_*) — sinon None + `has_pre_match_snapshot=0`.",
+        )
+    st.plotly_chart(build_snapshot_timeline(), width="stretch")
+    st.caption(
+        "Exemple : Alice joue le match A (jour 1) — le snapshot S1 est fetché après ; "
+        "elle rejoue le match B (jour 4) : refresh → S2, mais les features de B "
+        "utilisent <b>S1</b> (le dernier snapshot strictement antérieur) ; S2 servira "
+        "pour son prochain match. Le match A n'a aucun snapshot antérieur → "
+        "« non classé » (dégradation honnête, volume préservé). "
+        "<b>Mesure réelle (2026-12-23)</b> : 4,0 % des lignes ont un snapshot pré-match ; "
+        "1 563 matchs soloQ sur 159 017 ont 10/10 joueurs couverts — la couverture "
+        "<b>croît chaque jour</b> avec la collecte (politique de refresh)."
+    )
 
     # ------------------------------------------------------------------
     st.header("Les familles de features")
