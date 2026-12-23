@@ -25,10 +25,12 @@ TOKEN_TARGET = 100_000_000  # cible figée : 100M tokens dédupliqués de qualit
 
 # Dernière mesure complète du corpus (session scraping, tokenizer Qwen2.5 réel).
 # esports_games.txt a été ARCHIVÉ (décision utilisateur) → le corpus actif est
-# maintenant 100 % Reddit + wiki officiel + Data Dragon + patch notes.
-MEASURED_TOKENS = 76_100_000
+# maintenant 100 % Reddit + wiki officiel + Data Dragon + patch notes + lore.
+# L'API Arctic Shift est en panne depuis le 2026-12-21 (issue #99, pas d'ETA) :
+# les dumps mensuels BitTorrent prennent le relais pour Reddit.
+MEASURED_TOKENS = 78_400_000
 MEASURED_AT = "dernière mesure de la session scraping"
-GROWTH_PER_HOUR = 6_000_000  # ~5-7M tokens/h via Reddit
+GROWTH_PER_HOUR = 6_000_000  # ~5-7M tokens/h via Reddit (quand l'API répond)
 
 
 @st.cache_data(ttl=60)
@@ -80,16 +82,28 @@ def main() -> None:
     sources = pd.DataFrame(
         [
             {
-                "Source": "💬 Reddit via Arctic Shift",
+                "Source": "💬 Reddit via Arctic Shift (API)",
                 "Contenu": "Posts + commentaires, filtrés (score ≥ 2, ≥ 100 cars, deleted/removed et bots AutoMod exclus)",
-                "Volume": "≈ 314 Mo · **~74M tokens** (l'essentiel du corpus, croissance ~5-7M/h)",
-                "Script": "scrape_massive.py --reddit (via scrape_lol.py)",
+                "Volume": "≈ 314 Mo · **~74M tokens** (l'essentiel du corpus)",
+                "Script": "scrape_massive.py --reddit (via scrape_lol.py) — ⚠️ API en panne depuis le 2026-12-21 (HTTP 500/530, issue #99, pas d'ETA) : le scraper réessaie toutes les heures, les dumps (ligne suivante) prennent le relais",
+            },
+            {
+                "Source": "🧲 Dumps mensuels Arctic Shift (BitTorrent)",
+                "Contenu": "Reddit complet du mois en JSONL.zst (commentaires RC ~55 Go, posts RS ~17 Go), filtré localement sur les 8 subreddits LoL ciblés ; docs filtrés rejoignent les reddit_<sub>.txt existants (dédup cross-source API/dump via .seen partagé)",
+                "Volume": "~72 Go/mois téléchargés (data/dumps/, gitignoré) · yield dump 2026-11 : 40,4M lignes posts → 2 222 docs écrits (~0,4M tokens), commentaires en cours",
+                "Script": "fetch_dump.py (BitTorrent/libtorrent) + filter_dump.py (streaming zstd, checkpoint/reprise) — trackés dans le registre de jobs (page Scripts)",
             },
             {
                 "Source": "📜 Patch notes (wiki officiel Riot)",
                 "Contenu": "426 patch notes, de V0.8 beta (2011) à V26.x (2026), format <<<DOC>>>",
                 "Volume": "6,53 Mo · **1,86M tokens** (collectés en ~4,5 min, zéro erreur)",
-                "Script": "scrape_patchnotes.py — a servi de source de secours pendant la panne Arctic Shift (HTTP 530)",
+                "Script": "scrape_patchnotes.py — a servi de source de secours pendant la panne Arctic Shift",
+            },
+            {
+                "Source": "📖 Lore & wiki officiel Riot",
+                "Contenu": "Extracts MediaWiki en texte brut (zéro boilerplate) : 173 champions + mécaniques, runes, items, sorts, modes, monstres, et **lore Runeterra** (wiki_universe.txt : 1 811 pages régions/factions/champions)",
+                "Volume": "~9,9 Mo · **~2,2M tokens** (dont lore ~2,0M collecté en ~37 min, zéro erreur)",
+                "Script": "scrape_massive.py --wiki + scrape_wiki_extra.py (lore)",
             },
             {
                 "Source": "🎮 Data Dragon (Riot)",
@@ -97,20 +111,15 @@ def main() -> None:
                 "Volume": "~1,13 Mo · ~1 339 docs · **~339K tokens**",
                 "Script": "scrape_lol.py (spells_detailed) — champions/items orphelins (script ad-hoc non versionné)",
             },
-            {
-                "Source": "📖 Wiki officiel Riot",
-                "Contenu": "Extracts MediaWiki en texte brut (zéro boilerplate) : 173 champions + mécaniques, runes, items, sorts, modes, monstres (~245 docs)",
-                "Volume": "~0,77 Mo · **~201K tokens**",
-                "Script": "scrape_massive.py --wiki (via scrape_lol.py)",
-            },
         ]
     )
-    st.dataframe(sources, width="stretch", hide_index=True, height=280)
+    st.dataframe(sources, width="stretch", hide_index=True, height=340)
     st.caption(
         "Volumes Reddit déduits du total corpus moins les autres sources. "
         "**Archives (hors corpus DAPT)** : `esports_games.txt` (56 Mo / 20,8M tokens, "
         "template répétitif non reproductible) déplacé dans `data/text/_archive_esports/` "
-        "(décision utilisateur) ; ancien wiki Fandom dans `data/text/_archive_fandom/`."
+        "(décision utilisateur) ; ancien wiki Fandom dans `data/text/_archive_fandom/`. "
+        "Référence complète : `docs/scraping_sources.md` (sources 1 à 7)."
     )
 
     with st.expander("🗂️ Subreddits : validés dans l'archive vs morts") :
@@ -134,9 +143,10 @@ def main() -> None:
         documents séparés par le délimiteur `<<<DOC>>>` (corrige un bug de dédup sur textes
         multi-paragraphes) + sidecars `.seen` (hashes SHA1, zéro doublon) et
         `.checkpoint.json` (curseurs de reprise). Monitoring des runs dans `runs/`.
-        **Prévu (Phase 2)** : patch notes Riot, Liquipedia (API officielle), régénération
-        d'esports_games via script versionné. **Phase 3** : manifeste par source, dédup
-        inter-sources, split train/valid pour la perplexité DAPT.
+        **Déjà fait** : patch notes (426 notes), lore Runeterra (1 811 pages), dumps
+        mensuels BitTorrent en cours. **Reste à faire (Phase 2/3)** : Liquipedia
+        (API officielle), manifeste par source, dédup inter-sources, split train/valid
+        pour la perplexité DAPT.
         """
     )
 
@@ -191,7 +201,9 @@ def main() -> None:
         "`docs/scraping_sources.md` · comptage tokens : "
         "`python -m src.data_collection.count_tokens` · scraping massif : "
         "`python -m src.data_collection.scrape_massive --reddit --start 2024-01-01 --loop` · "
-        "patch notes : `python -m src.data_collection.scrape_patchnotes`"
+        "patch notes : `python -m src.data_collection.scrape_patchnotes` · "
+        "lore wiki : `python -m src.data_collection.scrape_wiki_extra` · "
+        "dumps : `fetch_dump.py` + `filter_dump.py`"
     )
 
 

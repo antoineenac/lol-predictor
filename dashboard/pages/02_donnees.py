@@ -31,6 +31,32 @@ from dashboard.theme import (
 ROOT = Path(__file__).resolve().parents[2]
 PARQUET = ROOT / "data" / "processed" / "match_features_full.parquet"
 PLAYERS_DIR = ROOT / "data" / "raw" / "players"
+MATCHES_DIR = ROOT / "data" / "raw" / "matches"
+PLAYERS_PARQUET_DIR = ROOT / "data" / "raw" / "players_parquet"
+
+
+@st.cache_data(ttl=300)
+def load_raw_collection_stats() -> dict:
+    """Mesure la collecte brute en direct (matchs, plateformes, contextes parquet).
+
+    Returns:
+        Dict avec n_matches, regions (dict plateforme -> nb), parquet_parts,
+        parquet_mb.
+    """
+    stats = {"n_matches": 0, "regions": {}, "parquet_parts": 0, "parquet_mb": 0.0}
+    if MATCHES_DIR.exists():
+        files = list(MATCHES_DIR.glob("*.json"))
+        stats["n_matches"] = len(files)
+        regions: dict[str, int] = {}
+        for f in files:
+            region = f.name.split("_")[0]
+            regions[region] = regions.get(region, 0) + 1
+        stats["regions"] = regions
+    if PLAYERS_PARQUET_DIR.exists():
+        parts = list(PLAYERS_PARQUET_DIR.glob("*.parquet"))
+        stats["parquet_parts"] = len(parts)
+        stats["parquet_mb"] = sum(p.stat().st_size for p in parts) / 1e6
+    return stats
 
 QUEUE_NAMES = {400: "Normal Draft", 420: "Classée Solo/Duo", 440: "Classée Flex"}
 RANK_ORDER = [
@@ -130,9 +156,10 @@ def main() -> None:
     with cols[2]:
         card(
             "📚 Corpus texte (data/text/)",
-            "Wiki LoL officiel, Reddit (Arctic Shift), Data Dragon, patch notes : corpus de "
-            "**~76M tokens** pour le **DAPT** (adaptation de domaine du LLM — "
-            "voir pages Scraping et DAPT). Cible : 100M tokens.",
+            "Wiki LoL officiel (dont lore Runeterra), Reddit (API + dumps mensuels), "
+            "Data Dragon, patch notes : corpus de **~78M tokens** pour le **DAPT** "
+            "(adaptation de domaine du LLM — voir pages Scraping et DAPT). "
+            "Cible : 100M tokens.",
         )
 
     # ------------------------------------------------------------------
@@ -147,6 +174,29 @@ def main() -> None:
     cols[2].metric("Joueurs distincts", f"{contexts['puuid'].nunique():,}".replace(",", " "))
     cols[3].metric("Patches", n_patches)
     cols[4].metric("Période", f"{dates.min():%d/%m/%Y} → {dates.max():%d/%m/%Y}")
+    st.caption(
+        "Métriques ci-dessus calculées sur le dataset features (parquet processed, "
+        "généré par le pipeline)."
+    )
+
+    # --- Collecte brute, mesurée en direct ---------------------------------
+    raw = load_raw_collection_stats()
+    st.markdown("**📥 Collecte brute en direct** (`data/raw/`, rafraîchi toutes les 5 min)")
+    rcols = st.columns(4)
+    rcols[0].metric("Matchs bruts collectés", f"{raw['n_matches']:,}".replace(",", " "))
+    rcols[1].metric("Plateformes / régions", len(raw["regions"]))
+    rcols[2].metric("Contextes joueurs (parquet)", f"{raw['parquet_mb']:.0f} Mo")
+    rcols[3].metric("Parts parquet joueurs", f"{raw['parquet_parts']:,}".replace(",", " "))
+    top_regions = sorted(raw["regions"].items(), key=lambda kv: -kv[1])[:6]
+    regions_txt = " · ".join(f"{r} : {n:,}".replace(",", " ") for r, n in top_regions)
+    st.caption(
+        f"Top plateformes : {regions_txt}. Checkpoints par région : "
+        "`data/raw/checkpoint_region_*.json` (collecte multi-région via "
+        "`scripts/launch_multi_region_collection.py`). "
+        f"⚠️ Le dataset features ci-dessus ({len(df):,} matchs) est en retard sur la "
+        "collecte brute : relancer `python -m src.feature_engineering.pipeline` pour "
+        "intégrer les nouveaux matchs."
+    )
 
     # ------------------------------------------------------------------
     st.header("Couverture temporelle et files de jeu")
