@@ -84,3 +84,24 @@ policy). Les matchs anciens gardent hist_*/Elo/stats mais perdent rang/mastery
 (« non classé » dans le prompt) — dégradation honnête, volume préservé. L'API Riot
 ne permettant aucun historique rétrospectif, les matchs d'avant le 19/12/2026 ne
 pourront jamais avoir de snapshot pré-match.
+
+## Dataset figé « propre » pour l'entraînement (2026-12-23, 18:40)
+
+- **Fichier** : `data/processed/jev_dataset_prematch_20261223.jsonl` — 1,92 Go,
+  sha256 `211aeaeed4d34e0e24960728c00241a6e2d98718932efd430441efe6312a3156`.
+- **162 534 exemples** (194 977 matchs bruts → 173 311 soloQ → 162 534 contextes
+  complets 10/10), balance **49,0 % blue**, période 2025-05-12 → 2026-12-23 15:54,
+  tri temporel croissant validé (372 sauts d'1 marche de patch = rollout Riot, bénin).
+- Construit en policy `pre_match` : rang/mastery = dernier snapshot fetché
+  strictement avant le match, sinon `None` (« non classé ») — **zéro anachronisme**.
+- **Bug noms de champions corrigé** (commit `6365926`) : export depuis
+  `match_features_full.parquet` ; validation automatique : 0 prompt « Inconnu »,
+  0 littéral NaN/Infinity, output/winner cohérents, vrais noms présents
+  (Kaisa, Yone, Thresh…).
+- **Couverture pré-match mesurée** (parquet régénéré) : 1 709 matchs 10/10,
+  3 814 ≥ 8/10, 9 748 avec au moins un joueur couvert (sur 173 311 soloQ) ;
+  8 524 prompts (5,24 %) contiennent au moins un rang réel. Les colonnes
+  `blue/red_pre_match_coverage` du parquet permettent de filtrer
+  (`--min-pre-match-coverage`) quand la couverture aura monté.
+- L'ancien `jev_dataset.jsonl` (12:38, bug « Inconnu » + snapshots anachroniques)
+  est **supersédé** et laissé tel quel (décision utilisateur).
