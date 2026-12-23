@@ -6,12 +6,20 @@ Chaîne de construction :
 2. Filtre qualité :
    - ``queue_id == 420`` (ranked soloQ — cohérent avec le prompt JEV ; le stock
      historique EUW1 contient des normales 400/430/440) ;
-   - matchs ayant des contextes joueurs réels (sinon les features sont des
-     imputations neutres sans signal).
+   - matchs avec contextes joueurs COMPLETS (>= MIN_CONTEXTS_PER_MATCH joueurs
+     enrichis — mesuré : 142 591/142 594 matchs ont 10/10, 3 partis seulement ;
+     en dessous, les features seraient des imputations neutres bruitées).
 3. Tri temporel croissant — ``finetune.py`` splitte les 15 % DERNIERS en
    validation (split temporel, jamais aléatoire).
 4. ``export_jev_dataset()`` → ``data/processed/jev_dataset.jsonl``
    (option B : prompt texte + bloc JSON structuré, ``include_structured=True``).
+
+Limitation connue (documentée) : les features rank/mastery des contextes sont
+des valeurs ACTUELLES (League-V4/Champion-Mastery ne fournissent pas
+d'historique) — snapshot au moment de la collecte, pas au moment du match.
+Acceptable tant que la collecte reste quasi temps réel ; les features
+historiques du pipeline (winrates, Elo, KDA…) sont, elles, strictement
+anti-leakage (matchs antérieurs uniquement).
 
 Usage:
     python scripts/build_jev_dataset.py
@@ -48,17 +56,24 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 SOLOQ_QUEUE_ID = 420
+#: Contextes joueurs minimum par match pour garder le match (10 = équipe complète).
+#: Mesuré sur la base : 142 591/142 594 matchs ont 10/10, 3 seulement partiels.
+MIN_CONTEXTS_PER_MATCH = 10
 
 
 def build_jev_dataset(
     min_rank_tier: str | None = None,
     skip_pipeline: bool = False,
-    output_name: str = "jev_dataset.jsonl",
+    output_name: str | None = None,
     job=None,
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin."""
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
     features_path = DATA_PROCESSED / f"match_dataset{suffix}.parquet"
+    # Suffixe de sortie aligné sur le filtre : --min-rank MASTER ne doit pas
+    # écraser le dataset complet non filtré.
+    if output_name is None:
+        output_name = f"jev_dataset{suffix}.jsonl"
     output_path = DATA_PROCESSED / output_name
 
     # 1. Pipeline de features (long : chargement de tous les matchs bruts)
@@ -85,14 +100,21 @@ def build_jev_dataset(
     dataset = dataset[dataset["queue_id"] == SOLOQ_QUEUE_ID]
     logger.info(f"Filtre soloQ (420) : {len(dataset):,}/{before:,} matchs conservés")
 
-    # Matchs avec contextes joueurs réels (sinon features imputées neutres)
+    # Matchs avec contextes joueurs COMPLETS (sinon features imputées neutres).
+    # Le dédoublonnage (match_id, puuid) de load_player_contexts garantit que
+    # le compte = nombre de joueurs distincts enrichis pour ce match.
     contexts = load_player_contexts(DATA_RAW / "players")
-    context_match_ids = set(contexts["match_id"].unique())
+    counts = contexts["match_id"].value_counts()
+    complete_match_ids = set(counts[counts >= MIN_CONTEXTS_PER_MATCH].index)
+    partial = int((counts < MIN_CONTEXTS_PER_MATCH).sum())
+    if partial:
+        logger.warning(f"{partial} matchs avec contextes partiels (< {MIN_CONTEXTS_PER_MATCH}) exclus")
     before = len(dataset)
-    dataset = dataset[dataset["match_id"].isin(context_match_ids)]
+    dataset = dataset[dataset["match_id"].isin(complete_match_ids)]
     logger.info(
-        f"Filtre contextes joueurs : {len(dataset):,}/{before:,} matchs conservés "
-        f"({len(context_match_ids):,} matchs avec contextes au total)"
+        f"Filtre contextes complets (>= {MIN_CONTEXTS_PER_MATCH}) : "
+        f"{len(dataset):,}/{before:,} matchs conservés "
+        f"({len(complete_match_ids):,} matchs complets au total)"
     )
 
     # 4. Tri temporel croissant (le split train/val de finetune.py prend les
@@ -130,7 +152,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--min-rank", type=str, default=None, help="Filtre tier min (ex: MASTER)")
     parser.add_argument("--skip-pipeline", action="store_true", help="Réexporte depuis le parquet existant")
-    parser.add_argument("--output-name", type=str, default="jev_dataset.jsonl")
+    parser.add_argument("--output-name", type=str, default=None,
+                        help="Nom du JSONL de sortie (défaut: jev_dataset<suffixe rang>.jsonl)")
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
