@@ -9,7 +9,6 @@ Deux parties :
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +29,6 @@ from dashboard.theme import (
 
 ROOT = Path(__file__).resolve().parents[2]
 PARQUET = ROOT / "data" / "processed" / "match_features_full.parquet"
-PLAYERS_DIR = ROOT / "data" / "raw" / "players"
 MATCHES_DIR = ROOT / "data" / "raw" / "matches"
 PLAYERS_PARQUET_DIR = ROOT / "data" / "raw" / "players_parquet"
 
@@ -59,10 +57,6 @@ def load_raw_collection_stats() -> dict:
     return stats
 
 QUEUE_NAMES = {400: "Normal Draft", 420: "Classée Solo/Duo", 440: "Classée Flex"}
-RANK_ORDER = [
-    "IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD",
-    "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER", "UNRANKED",
-]
 ROLES = ("top", "jungle", "middle", "bottom", "utility")
 
 
@@ -73,24 +67,31 @@ def load_matches() -> pd.DataFrame:
 
 
 @st.cache_data
-def load_player_contexts() -> pd.DataFrame:
-    """Charge les contextes joueurs enrichis (rang, maîtrise) depuis le raw.
+def load_enrichment_coverage(df: pd.DataFrame) -> dict:
+    """Mesure la couverture réelle de l'enrichissement joueurs sur le parquet features.
+
+    Args:
+        df: Dataset features (une ligne par match).
 
     Returns:
-        DataFrame avec match_id, puuid et rank_tier par contexte joueur.
+        Dict avec les parts de matchs par niveau de couverture et les stats soloQ.
     """
-    records = []
-    for filepath in sorted(PLAYERS_DIR.glob("*.json")):
-        with open(filepath, encoding="utf-8") as f:
-            ctx = json.load(f)
-        records.append(
-            {
-                "match_id": ctx.get("match_id"),
-                "puuid": ctx.get("puuid"),
-                "rank_tier": ctx.get("rank_tier") or "UNRANKED",
-            }
-        )
-    return pd.DataFrame(records)
+    has_ctx = df["blue_no_history_count"].notna()
+    rank_blue = df["blue_rank_score_mean"].fillna(0) > 0
+    rank_red = df["red_rank_score_mean"].fillna(0) > 0
+    has_rank = has_ctx & (rank_blue | rank_red)
+    full_hist = has_ctx & (
+        df["blue_no_history_count"].fillna(5) + df["red_no_history_count"].fillna(5) == 0
+    )
+    soloq = df["queue_id"] == 420
+    return {
+        "pct_ctx": float(has_ctx.mean()),
+        "pct_rank": float(has_rank.mean()),
+        "pct_full": float(full_hist.mean()),
+        "n_full": int(full_hist.sum()),
+        "n_soloq": int(soloq.sum()),
+        "n_soloq_full": int((soloq & full_hist).sum()),
+    }
 
 
 def classify_features(columns: list[str]) -> dict[str, list[str]]:
@@ -134,7 +135,7 @@ def main() -> None:
     )
 
     df = load_matches()
-    contexts = load_player_contexts()
+    raw = load_raw_collection_stats()
 
     # ------------------------------------------------------------------
     st.header("Ce qu'on collecte")
@@ -149,17 +150,20 @@ def main() -> None:
     with cols[1]:
         card(
             "🎖️ Contextes joueurs (enrichissement)",
-            f"<b>{len(contexts):,}</b> contextes dans <code>data/raw/players/</code> : rang "
-            "(tier, division, LP), maîtrise champion (niveau, points) et stats du match, "
-            "récupérés via league-v4 et champion-mastery-v4.".replace(",", " "),
+            f"<b>{raw['parquet_parts']:,}</b> parts parquet dans "
+            "<code>data/raw/players_parquet/</code> "
+            f"({raw['parquet_mb']:.0f} Mo) : rang (tier, division, LP), maîtrise champion "
+            "et stats du match, via league-v4 et champion-mastery-v4 — collecte "
+            "multi-région. L'ancien dossier <code>data/raw/players/</code> (JSON legacy) "
+            "n'est plus la source principale.".replace(",", " "),
         )
     with cols[2]:
         card(
             "📚 Corpus texte (data/text/)",
             "Wiki LoL officiel (dont lore Runeterra), Reddit (API + dumps mensuels), "
-            "Data Dragon, patch notes : corpus de **~78M tokens** pour le **DAPT** "
+            "Data Dragon, patch notes : corpus de **~106M tokens** pour le **DAPT** "
             "(adaptation de domaine du LLM — voir pages Scraping et DAPT). "
-            "Cible : 100M tokens.",
+            "🎉 Cible 100M tokens **atteinte et dépassée**.",
         )
 
     # ------------------------------------------------------------------
@@ -169,11 +173,11 @@ def main() -> None:
     ts = ts.where(ts < 1e11, ts // 1000)
     dates = pd.to_datetime(ts, unit="s", utc=True)
     cols = st.columns(5)
-    cols[0].metric("Matchs", f"{len(df):,}".replace(",", " "))
-    cols[1].metric("Contextes joueurs", f"{len(contexts):,}".replace(",", " "))
-    cols[2].metric("Joueurs distincts", f"{contexts['puuid'].nunique():,}".replace(",", " "))
-    cols[3].metric("Patches", n_patches)
-    cols[4].metric("Période", f"{dates.min():%d/%m/%Y} → {dates.max():%d/%m/%Y}")
+    cols[0].metric("Matchs (features)", f"{len(df):,}".replace(",", " "))
+    cols[1].metric("Colonnes", df.shape[1])
+    cols[2].metric("Patches", n_patches)
+    cols[3].metric("Période", f"{dates.min():%d/%m/%Y} → {dates.max():%d/%m/%Y}")
+    cols[4].metric("Matchs bruts (live)", f"{raw['n_matches']:,}".replace(",", " "))
     st.caption(
         "Métriques ci-dessus calculées sur le dataset features (parquet processed, "
         "généré par le pipeline)."
@@ -182,11 +186,10 @@ def main() -> None:
     # --- Collecte brute, mesurée en direct ---------------------------------
     raw = load_raw_collection_stats()
     st.markdown("**📥 Collecte brute en direct** (`data/raw/`, rafraîchi toutes les 5 min)")
-    rcols = st.columns(4)
-    rcols[0].metric("Matchs bruts collectés", f"{raw['n_matches']:,}".replace(",", " "))
-    rcols[1].metric("Plateformes / régions", len(raw["regions"]))
-    rcols[2].metric("Contextes joueurs (parquet)", f"{raw['parquet_mb']:.0f} Mo")
-    rcols[3].metric("Parts parquet joueurs", f"{raw['parquet_parts']:,}".replace(",", " "))
+    rcols = st.columns(3)
+    rcols[0].metric("Plateformes / régions", len(raw["regions"]))
+    rcols[1].metric("Contextes joueurs (parquet)", f"{raw['parquet_mb']:.0f} Mo")
+    rcols[2].metric("Parts parquet joueurs", f"{raw['parquet_parts']:,}".replace(",", " "))
     top_regions = sorted(raw["regions"].items(), key=lambda kv: -kv[1])[:6]
     regions_txt = " · ".join(f"{r} : {n:,}".replace(",", " ") for r, n in top_regions)
     st.caption(
@@ -276,37 +279,55 @@ def main() -> None:
 
     # ------------------------------------------------------------------
     st.header("Enrichissement joueurs : rang et maîtrise")
-    n_covered = contexts["match_id"].nunique()
-    coverage = n_covered / len(df)
-    cols = st.columns(3)
-    cols[0].metric("Matchs enrichis", f"{n_covered:,}".replace(",", " "))
-    cols[1].metric("Couverture", f"{coverage:.1%}")
-    cols[2].metric("Joueurs distincts", f"{contexts['puuid'].nunique():,}".replace(",", " "))
-
-    rank_dist = (
-        contexts["rank_tier"].value_counts().reindex(RANK_ORDER).dropna().reset_index()
+    cov = load_enrichment_coverage(df)
+    cols = st.columns(4)
+    cols[0].metric("Matchs avec contexts joueurs", f"{cov['pct_ctx']:.0%}")
+    cols[1].metric("Matchs avec rang réel", f"{cov['pct_rank']:.0%}")
+    cols[2].metric("Matchs 10/10 avec historique", f"{cov['pct_full']:.0%}")
+    cols[3].metric(
+        "SoloQ 10/10 historique",
+        f"{cov['n_soloq_full']:,} / {cov['n_soloq']:,}".replace(",", " "),
     )
-    rank_dist.columns = ["rang", "n"]
+
+    cov_df = pd.DataFrame(
+        {
+            "Niveau de couverture": [
+                "Contextes joueurs présents",
+                "Rang réel (non imputé)",
+                "10/10 joueurs avec historique",
+            ],
+            "Part des matchs": [cov["pct_ctx"], cov["pct_rank"], cov["pct_full"]],
+        }
+    )
     fig = go.Figure(
         go.Bar(
-            x=rank_dist["rang"],
-            y=rank_dist["n"],
+            x=cov_df["Niveau de couverture"],
+            y=cov_df["Part des matchs"],
             marker_color=ORANGE,
-            hovertemplate="%{x}<br>%{y} contextes<extra></extra>",
+            text=[f"{v:.0%}" for v in cov_df["Part des matchs"]],
+            textposition="outside",
+            hovertemplate="%{x}<br>%{y:.1%} des matchs<extra></extra>",
         )
     )
-    style_fig(fig, "Distribution des rangs (contextes enrichis)")
-    fig.update_layout(xaxis_title="Rang", yaxis_title="Contextes", height=350)
+    style_fig(fig, "Couverture réelle de l'enrichissement (mesurée sur le parquet features)")
+    fig.update_layout(
+        yaxis=dict(tickformat=".0%", range=[0, 1.15]),
+        height=320,
+        xaxis_title="",
+        yaxis_title="Part des matchs",
+    )
     st.plotly_chart(fig, width="stretch")
 
-    if coverage < 0.5:
-        st.warning(
-            f"⚠️ **Limite actuelle** : seuls {coverage:.1%} des matchs ont un enrichissement "
-            "rang/maîtrise. Pour les autres, les features joueurs sont imputées "
-            "(valeurs neutres). Étendre la collecte d'enrichissement "
-            "(league-v4 + champion-mastery-v4) est le levier n°1 pour améliorer "
-            "la qualité des features joueurs."
-        )
+    st.info(
+        "📖 **Limitation actuelle = les snapshots pré-match** (voir page Features, section "
+        "« snapshots temporels ») : les API Riot ne donnant que des valeurs actuelles, les "
+        "matchs anciens ont honnêtement rang/mastery = « non classé » — 4 % des lignes "
+        "ont un snapshot pré-match à ce jour, et la couverture **croît chaque jour** avec "
+        "la collecte (politique de refresh). Le rebuild du parquet avec la policy "
+        "« pre_match » est en attente d'arbitrage utilisateur. "
+        "Contextes stockés dans `data/raw/players_parquet/` (collecte multi-région) ; "
+        "l'ancien dossier `data/raw/players/` (JSON legacy) n'est plus la source principale."
+    )
 
     # ------------------------------------------------------------------
     st.header("Features extraites")

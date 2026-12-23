@@ -23,14 +23,15 @@ TEXT_DIR = ROOT / "data" / "text"
 CORPUS_STATS = TEXT_DIR / "corpus_stats.json"
 TOKEN_TARGET = 100_000_000  # cible figée : 100M tokens dédupliqués de qualité
 
-# Dernière mesure complète du corpus (session scraping, tokenizer Qwen2.5 réel).
-# esports_games.txt a été ARCHIVÉ (décision utilisateur) → le corpus actif est
-# maintenant 100 % Reddit + wiki officiel + Data Dragon + patch notes + lore.
-# L'API Arctic Shift est en panne depuis le 2026-12-21 (issue #99, pas d'ETA) :
-# les dumps mensuels BitTorrent prennent le relais pour Reddit.
-MEASURED_TOKENS = 78_400_000
-MEASURED_AT = "dernière mesure de la session scraping"
-GROWTH_PER_HOUR = 6_000_000  # ~5-7M tokens/h via Reddit (quand l'API répond)
+# État final du corpus (session scraping, double comptage indépendant tokenizer
+# Qwen2.5, 2026-12-23) : CIBLE 100M ATTEINTE ET DÉPASSÉE.
+# esports_games.txt archivé (décision utilisateur) → corpus actif 100 % Reddit +
+# wiki officiel + Data Dragon + patch notes + lore. L'API Arctic Shift est en
+# panne depuis le 2026-12-21 (issue #99, pas d'ETA) : les dumps mensuels
+# BitTorrent ont pris le relais et le pipeline s'est arrêté automatiquement
+# à la cible (~308 Go téléchargés, chaque dump supprimé après filtrage validé).
+MEASURED_TOKENS = 105_599_841
+MEASURED_AT = "mesure finale de la session scraping (2026-12-23)"
 
 
 @st.cache_data(ttl=60)
@@ -57,24 +58,30 @@ def main() -> None:
 
     # ------------------------------------------------------------------
     st.header("État du corpus")
+    ratio = MEASURED_TOKENS / TOKEN_TARGET
     cols = st.columns(4)
     cols[0].metric("Tokens mesurés", f"{MEASURED_TOKENS/1e6:.1f}M")
     cols[1].metric("Cible", "100M tokens")
-    cols[2].metric("Progression", f"{MEASURED_TOKENS/TOKEN_TARGET:.0%}")
-    cols[3].metric("Croissance", f"~{GROWTH_PER_HOUR/1e6:.0f}M tokens/h")
+    cols[2].metric("Progression", f"{ratio:.1%}")
+    cols[3].metric("Statut", "🎉 Atteinte")
     st.progress(
-        MEASURED_TOKENS / TOKEN_TARGET,
-        text=f"{MEASURED_TOKENS/1e6:.1f}M / 100M tokens — mesure du {MEASURED_AT} "
-        "(session scraping, tokenizer Qwen2.5 réel)",
+        min(1.0, ratio),
+        text=f"{MEASURED_TOKENS/1e6:.1f}M / 100M tokens — {MEASURED_AT} "
+        "(double comptage indépendant, tokenizer Qwen2.5 réel)",
+    )
+    st.success(
+        "🎉 **Cible 100M tokens atteinte et dépassée (105,6 %)** — pipeline de dumps "
+        "arrêté automatiquement à la cible. Séquence : dumps 2026-11 → 2026-07 "
+        "(+27M tokens en ~4 h 49), ~308 Go téléchargés via BitTorrent, chaque dump "
+        "supprimé après filtrage validé (`data/dumps/` ne fait plus que 482 Ko). "
+        "L'API Arctic Shift reste en panne (HTTP 500) — le scraper API continue "
+        "ses retries horaires."
     )
     st.caption(
-        "Corpus en croissance live (collecte Reddit en cours). Dernière mesure complète : "
-        f"{MEASURED_AT} — pour une mesure exacte à jour : "
-        "`python -m src.data_collection.count_tokens` (stats dans "
-        "`data/text/corpus_stats.json`). Cible figée : 100M tokens dédupliqués de qualité "
-        "(Gururangan et al. 2020 : des gains DAPT même avec des corpus plus petits). "
-        "Le corpus actif est maintenant 100 % Reddit + wiki officiel + Data Dragon + "
-        "patch notes (esports_games archivé)."
+        "**Répartition finale du corpus** : leagueoflegends 80,5M · summonerschool 16,9M · "
+        "aram 2,1M · lol 1,2M · lolesports 0,56M · wiki/patchnotes/Data Dragon ~4,4M · "
+        "urf/Meta/TopLane ~40K tokens. Référence : `docs/scraping_sources.md` "
+        "(section « Usage projet global », commit 7840284)."
     )
 
     # ------------------------------------------------------------------
@@ -82,15 +89,15 @@ def main() -> None:
     sources = pd.DataFrame(
         [
             {
-                "Source": "💬 Reddit via Arctic Shift (API)",
-                "Contenu": "Posts + commentaires, filtrés (score ≥ 2, ≥ 100 cars, deleted/removed et bots AutoMod exclus)",
-                "Volume": "≈ 314 Mo · **~74M tokens** (l'essentiel du corpus)",
-                "Script": "scrape_massive.py --reddit (via scrape_lol.py) — ⚠️ API en panne depuis le 2026-12-21 (HTTP 500/530, issue #99, pas d'ETA) : le scraper réessaie toutes les heures, les dumps (ligne suivante) prennent le relais",
+                "Source": "💬 Reddit via Arctic Shift (API) + dumps mensuels",
+                "Contenu": "Posts + commentaires, filtrés (score ≥ 2, ≥ 100 cars, deleted/removed et bots AutoMod exclus) — via l'API quand elle répond, sinon via les dumps mensuels BitTorrent",
+                "Volume": "≈ 440 Mo · **~101M tokens** (leagueoflegends 80,5M · summonerschool 16,9M · aram 2,1M · lol 1,2M · lolesports 0,56M · autres ~40K)",
+                "Script": "scrape_massive.py --reddit (API, retries horaires pendant la panne) + fetch_dump.py / filter_dump.py (dumps, pipeline terminé à la cible)",
             },
             {
                 "Source": "🧲 Dumps mensuels Arctic Shift (BitTorrent)",
                 "Contenu": "Reddit complet du mois en JSONL.zst (commentaires RC ~55 Go, posts RS ~17 Go), filtré localement sur les 8 subreddits LoL ciblés ; docs filtrés rejoignent les reddit_<sub>.txt existants (dédup cross-source API/dump via .seen partagé)",
-                "Volume": "~72 Go/mois téléchargés (data/dumps/, gitignoré) · yield dump 2026-11 : 40,4M lignes posts → 2 222 docs écrits (~0,4M tokens), commentaires en cours",
+                "Volume": "≈ 308 Go téléchargés au total (data/dumps/, gitignoré) · dumps 2026-11 → 2026-07 filtrés (+27M tokens) · **terminé : arrêt auto à la cible**, dumps supprimés après validation",
                 "Script": "fetch_dump.py (BitTorrent/libtorrent) + filter_dump.py (streaming zstd, checkpoint/reprise) — trackés dans le registre de jobs (page Scripts)",
             },
             {
@@ -144,9 +151,10 @@ def main() -> None:
         multi-paragraphes) + sidecars `.seen` (hashes SHA1, zéro doublon) et
         `.checkpoint.json` (curseurs de reprise). Monitoring des runs dans `runs/`.
         **Déjà fait** : patch notes (426 notes), lore Runeterra (1 811 pages), dumps
-        mensuels BitTorrent en cours. **Reste à faire (Phase 2/3)** : Liquipedia
-        (API officielle), manifeste par source, dédup inter-sources, split train/valid
-        pour la perplexité DAPT.
+        mensuels BitTorrent (cible 100M atteinte, pipeline arrêté automatiquement).
+        **Reste à faire (Phase 3)** : Liquipedia (API officielle), manifeste par source,
+        dédup inter-sources, split train/valid pour la perplexité DAPT — et lancer le
+        DAPT sur ce corpus complet.
         """
     )
 
