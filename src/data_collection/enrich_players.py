@@ -181,8 +181,14 @@ def build_context(
     match_id: str,
     rank: Optional[LeagueEntryDTO],
     mastery_data: Optional[dict],
+    fetched_at: int = 0,
 ) -> PlayerMatchContext:
-    """Construit le PlayerMatchContext d'un participant depuis le store."""
+    """Construit le PlayerMatchContext d'un participant depuis le store.
+
+    ``fetched_at`` horodate (epoch ms) le fetch des valeurs rang/mastery de cette
+    ligne — requis pour le join « snapshot strictement pré-match » en feature
+    engineering. 0 = inconnu (legacy).
+    """
     puuid = participant.get("puuid", "")
     champion_id = participant.get("championId", 0)
 
@@ -211,6 +217,7 @@ def build_context(
         patch_version=".".join(info.get("gameVersion", "").split(".")[:2]),
         queue_id=info.get("queueId", 0),
         game_creation_timestamp=info.get("gameCreation", 0),
+        fetched_at=fetched_at,
     )
 
 
@@ -247,7 +254,10 @@ class ContextWriter:
     """
 
     def __init__(
-        self, output_format: str, force: bool = False, flush_interval: float = PARQUET_FLUSH_INTERVAL
+        self,
+        output_format: str,
+        force: bool = False,
+        flush_interval: float = PARQUET_FLUSH_INTERVAL,
     ):
         self.output_format = output_format
         self.force = force
@@ -312,9 +322,7 @@ class ContextWriter:
         logger.info(f"  Part écrite : {filepath.name} ({len(df)} lignes)")
         # La vérité disque avance : les paires flushées ne seront plus
         # régénérées après un redémarrage.
-        self._existing_pairs.update(
-            (row["match_id"], row["puuid"]) for row in self._buffer
-        )
+        self._existing_pairs.update((row["match_id"], row["puuid"]) for row in self._buffer)
         self._part_idx += 1
         self._buffer = []
         self._last_flush = time.monotonic()
@@ -382,6 +390,8 @@ async def enrich_all(
 
     # 2. État du store
     ranks_map = store.get_all_ranks()  # puuid -> entry (None = unranked, clé présente)
+    rank_ts_map = store.get_all_rank_fetched_ats()  # puuid -> epoch ms du fetch
+    mastery_ts_map = store.get_all_masteries_fetched_ats()
     _, mastery_rows = store.enriched_puuids()
     mastery_set = set(mastery_rows)
 
@@ -446,7 +456,12 @@ async def enrich_all(
             rank = LeagueEntryDTO(**rank_data) if rank_data else None
             masteries = masteries_lru.get(puuid) or {}
             mastery_data = masteries.get(str(champion_id))
-            writer.write_context(build_context(participant, info, match_id, rank, mastery_data))
+            # Horodatage du snapshot = max(fetch rang, fetch masteries) : les deux
+            # valeurs de la ligne sont « aussi récentes que » ce timestamp.
+            fetched_at = max(rank_ts_map.get(puuid, 0), mastery_ts_map.get(puuid, 0))
+            writer.write_context(
+                build_context(participant, info, match_id, rank, mastery_data, fetched_at)
+            )
 
     async def fetch_ranks(puuids: list[str]) -> None:
         if not puuids:
@@ -458,7 +473,7 @@ async def enrich_all(
                     (e for e in entries if e.get("queueType") == "RANKED_SOLO_5x5"),
                     None,
                 )
-                store.set_rank(puuid, soloq)
+                rank_ts_map[puuid] = store.set_rank(puuid, soloq)
                 ranks_map[puuid] = soloq
                 stats["ranks_fetched"] += 1
             else:
@@ -471,7 +486,7 @@ async def enrich_all(
         result = await client.get_champion_masteries_batch(puuids, platform)
         for puuid, masteries in result.items():
             if masteries is not None:
-                store.set_masteries(puuid, masteries)
+                mastery_ts_map[puuid] = store.set_masteries(puuid, masteries)
                 mastery_set.add(puuid)
                 stats["masteries_fetched"] += 1
             else:

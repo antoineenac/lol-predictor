@@ -144,10 +144,9 @@ async def run_region(
         enrich_batch_size=args.enrich_batch_size,
         max_queue_size=args.max_queue_size,
         progress_callback=on_progress,
+        snapshot_refresh_days=args.snapshot_refresh_days,
     )
-    seeds = await collector.seed_from_ladder(
-        args.seed_tier, args.seed_division, args.seed_pages
-    )
+    seeds = await collector.seed_from_ladder(args.seed_tier, args.seed_division, args.seed_pages)
     return await collector.run(seeds, args.max_matches_per_region)
 
 
@@ -179,16 +178,13 @@ async def async_main(args: argparse.Namespace, job) -> None:
     # un par cluster régional (Match-V5), partagé entre les plateformes du
     # cluster. Le client unique a ses limiters instantanés par hôte.
     platform_budgets = {
-        p.value: SlidingWindowBudget(args.req_per_window, args.window_seconds)
-        for p in platforms
+        p.value: SlidingWindowBudget(args.req_per_window, args.window_seconds) for p in platforms
     }
     cluster_budgets: dict[str, SlidingWindowBudget] = {}
     for p in platforms:
         cluster = PLATFORM_TO_CLUSTER[p].value
         if cluster not in cluster_budgets:
-            cluster_budgets[cluster] = SlidingWindowBudget(
-                args.req_per_window, args.window_seconds
-            )
+            cluster_budgets[cluster] = SlidingWindowBudget(args.req_per_window, args.window_seconds)
 
     with EnrichmentStore(STORE_DB_FILE) as store:
         writer = ContextWriter("parquet", flush_interval=30.0)
@@ -228,8 +224,7 @@ async def async_main(args: argparse.Namespace, job) -> None:
 
     if failures:
         raise RuntimeError(
-            f"{len(failures)} région(s) en échec : "
-            + ", ".join(f"{p} ({e})" for p, e in failures)
+            f"{len(failures)} région(s) en échec : " + ", ".join(f"{p} ({e})" for p, e in failures)
         )
 
     progress, overall = aggregator.snapshot()
@@ -277,6 +272,16 @@ def main() -> None:
         help="Requêtes HTTP concurrentes max (toutes régions, client partagé)",
     )
     parser.add_argument("--max-queue-size", type=int, default=20000)
+    parser.add_argument(
+        "--snapshot-refresh-days",
+        type=float,
+        default=1.0,
+        help=(
+            "Ré-fetch rang/masteries d'un joueur réapparaissant avec un snapshot "
+            "plus vieux que ce délai (défaut 1.0 jour). Construit l'historique de "
+            "snapshots horodatés requis pour le join pré-match anti-leakage."
+        ),
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 

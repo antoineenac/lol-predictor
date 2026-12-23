@@ -233,4 +233,7 @@ def build_player_features(
         "hist_champion_winrate",
         "hist_role_games",
     ]
-    return df[feature_cols]
+    # Diagnostics du join temporel des snapshots (présents si la policy
+    # « pre_match » a été appliquée en amont dans le pipeline)
+    extra_cols = [c for c in ("has_pre_match_snapshot", "snapshot_lag_ms") if c in df.columns]
+    return df[feature_cols + extra_cols]

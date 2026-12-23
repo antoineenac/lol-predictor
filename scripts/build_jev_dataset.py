@@ -21,6 +21,14 @@ Acceptable tant que la collecte reste quasi temps réel ; les features
 historiques du pipeline (winrates, Elo, KDA…) sont, elles, strictement
 anti-leakage (matchs antérieurs uniquement).
 
+Depuis le fix « snapshots temporels » (2026-12-23) : chaque contexte porte
+``fetched_at`` et le pipeline applique par défaut ``snapshot_policy="pre_match"``
+— les champs rang/mastery de chaque ligne sont substitués par le snapshot du
+joueur fetché STRICTEMENT avant le match (None si aucun, ex. première
+apparition ou matchs anciens). Le collecteur re-fetche les snapshots périmés
+(``--snapshot-refresh-days``) pour alimenter cet historique. Utiliser
+``--snapshot-policy latest`` pour retrouver l'ancien comportement.
+
 Usage:
     python scripts/build_jev_dataset.py
     python scripts/build_jev_dataset.py --min-rank MASTER
@@ -66,6 +74,7 @@ def build_jev_dataset(
     skip_pipeline: bool = False,
     output_name: str | None = None,
     job=None,
+    snapshot_policy: str = "pre_match",
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin."""
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
@@ -78,6 +87,7 @@ def build_jev_dataset(
 
     # 1. Pipeline de features (long : chargement de tous les matchs bruts)
     if not skip_pipeline:
+
         def report(progress: float, message: str) -> None:
             if job is not None:
                 job.set_progress(progress * 0.8, message)
@@ -87,6 +97,7 @@ def build_jev_dataset(
             output_dir=DATA_PROCESSED,
             min_rank_tier=min_rank_tier,
             progress_callback=report,
+            snapshot_policy=snapshot_policy,
         )
     else:
         logger.info(f"Pipeline sauté — réexport depuis {features_path}")
@@ -108,7 +119,9 @@ def build_jev_dataset(
     complete_match_ids = set(counts[counts >= MIN_CONTEXTS_PER_MATCH].index)
     partial = int((counts < MIN_CONTEXTS_PER_MATCH).sum())
     if partial:
-        logger.warning(f"{partial} matchs avec contextes partiels (< {MIN_CONTEXTS_PER_MATCH}) exclus")
+        logger.warning(
+            f"{partial} matchs avec contextes partiels (< {MIN_CONTEXTS_PER_MATCH}) exclus"
+        )
     before = len(dataset)
     dataset = dataset[dataset["match_id"].isin(complete_match_ids)]
     logger.info(
@@ -151,9 +164,25 @@ def build_jev_dataset(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--min-rank", type=str, default=None, help="Filtre tier min (ex: MASTER)")
-    parser.add_argument("--skip-pipeline", action="store_true", help="Réexporte depuis le parquet existant")
-    parser.add_argument("--output-name", type=str, default=None,
-                        help="Nom du JSONL de sortie (défaut: jev_dataset<suffixe rang>.jsonl)")
+    parser.add_argument(
+        "--skip-pipeline", action="store_true", help="Réexporte depuis le parquet existant"
+    )
+    parser.add_argument(
+        "--output-name",
+        type=str,
+        default=None,
+        help="Nom du JSONL de sortie (défaut: jev_dataset<suffixe rang>.jsonl)",
+    )
+    parser.add_argument(
+        "--snapshot-policy",
+        type=str,
+        default="pre_match",
+        choices=["pre_match", "latest"],
+        help=(
+            "pre_match (défaut) : snapshots rang/mastery strictement antérieurs au "
+            "match ; latest : snapshot au moment de la collecte (comportement historique)"
+        ),
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
@@ -161,7 +190,8 @@ def main() -> None:
         script="feature_engineering.build_jev_dataset",
         objective=(
             f"Construction du dataset JEV depuis les données collectées "
-            f"(filtre soloQ 420 + contextes réels, tri temporel, option B)"
+            f"(filtre soloQ 420 + contextes réels, tri temporel, option B, "
+            f"snapshots {args.snapshot_policy})"
             + (f", rang >= {args.min_rank}" if args.min_rank else "")
         ),
         launched_by=args.launched_by,
@@ -171,6 +201,7 @@ def main() -> None:
             skip_pipeline=args.skip_pipeline,
             output_name=args.output_name,
             job=job,
+            snapshot_policy=args.snapshot_policy,
         )
 
 

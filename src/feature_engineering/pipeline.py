@@ -200,6 +200,8 @@ def run_pipeline(
     min_champion_games: int = 5,
     min_rank_tier: str | None = None,
     progress_callback: Callable[[float, str], None] | None = None,
+    snapshot_policy: str = "pre_match",
+    max_snapshot_age_days: float | None = None,
 ) -> pd.DataFrame:
     """Exécute le pipeline complet et sauvegarde le dataset.
 
@@ -211,10 +213,18 @@ def run_pipeline(
         min_rank_tier: Tier minimum pour filtrer (ex: "MASTER"). None = pas de filtre.
         progress_callback: Callback optionnel (progress 0..1, message) appelé à
             chaque étape — utilisé pour le registre de jobs du dashboard.
+        snapshot_policy: « pre_match » (défaut) substitue les snapshots
+            rang/mastery par le dernier fetch strictement antérieur au match
+            (anti-leakage strict, voir temporal_contexts) ; « latest » garde le
+            comportement historique (snapshot au moment de la collecte).
+        max_snapshot_age_days: Borne optionnelle sur l'âge du snapshot pré-match
+            utilisé (None = pas de borne).
     """
+
     def report(progress: float, message: str) -> None:
         if progress_callback is not None:
             progress_callback(progress, message)
+
     logger.info("=" * 60)
     logger.info("Pipeline de feature engineering — démarrage")
     logger.info("=" * 60)
@@ -223,6 +233,18 @@ def run_pipeline(
     report(0.05, "Chargement des données brutes…")
     matches = load_matches(raw_dir / "matches")
     contexts = load_player_contexts(raw_dir / "players")
+
+    # 1b. Join temporel des snapshots rang/mastery (anti-leakage strict)
+    if snapshot_policy == "pre_match":
+        try:
+            from .temporal_contexts import apply_pre_match_snapshots
+        except ImportError:
+            from temporal_contexts import apply_pre_match_snapshots
+
+        max_age_ms = int(max_snapshot_age_days * 86_400_000) if max_snapshot_age_days else None
+        contexts = apply_pre_match_snapshots(contexts, max_snapshot_age_ms=max_age_ms)
+    elif snapshot_policy != "latest":
+        raise ValueError(f"snapshot_policy inconnu : {snapshot_policy!r}")
 
     # 2. Features champions (winrates sans leakage)
     logger.info("\n[1/4] Features champions...")
@@ -293,6 +315,16 @@ if __name__ == "__main__":
         help="Tier minimum pour filtrer les matchs (ex: MASTER)",
     )
     parser.add_argument(
+        "--snapshot-policy",
+        type=str,
+        default="pre_match",
+        choices=["pre_match", "latest"],
+        help=(
+            "pre_match (défaut) : snapshots rang/mastery strictement antérieurs au "
+            "match (anti-leakage) ; latest : snapshot au moment de la collecte"
+        ),
+    )
+    parser.add_argument(
         "--launched-by",
         type=str,
         default=None,
@@ -306,14 +338,18 @@ if __name__ == "__main__":
         track_job = None  # Exécution directe hors package : pas de tracking
 
     if track_job is None:
-        run_pipeline(min_rank_tier=args.min_rank)
+        run_pipeline(min_rank_tier=args.min_rank, snapshot_policy=args.snapshot_policy)
     else:
         with track_job(
             script="feature_engineering.pipeline",
-            objective=f"Feature engineering sur data/raw (min_rank={args.min_rank or 'aucun'})",
+            objective=(
+                f"Feature engineering sur data/raw (min_rank={args.min_rank or 'aucun'}, "
+                f"snapshots={args.snapshot_policy})"
+            ),
             launched_by=args.launched_by,
         ) as job:
             run_pipeline(
                 min_rank_tier=args.min_rank,
                 progress_callback=job.set_progress,
+                snapshot_policy=args.snapshot_policy,
             )

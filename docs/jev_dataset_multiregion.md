@@ -53,3 +53,34 @@ de la v2 déçoivent, l'option (c) reste applicable via `build_jev_dataset.py`.
 Décision GPU au même moment : **aucun run autorisé pour l'instant** (v1 `best_adapter`
 ayant évalué au niveau chance — AUC 0.500 — sur l'ancien dataset, une sonde 1 epoch
 sera probablement préférée à un engagement 2-3 epochs le moment venu).
+
+## Fix structurel (2026-12-23, demande utilisateur) : snapshots temporels
+
+L'arbitrage (a) ci-dessus valait pour le dataset existant. L'utilisateur a ensuite
+demandé une modification de la **manière de requêter** pour construire des datasets
+sans anachronisme. Mécanisme en 3 piliers :
+
+1. **Horodatage** : chaque ligne de contexte porte `fetched_at` (epoch ms du fetch
+   rang/mastery). Le store SQLite stamped ses lignes (`fetched_at`, migration
+   automatique) ; les parts legacy sont approximées par le mtime du fichier part
+   (borne supérieure du fetch, documenté).
+2. **Refresh policy côté collecte** : `collect_region.py --snapshot-refresh-days`
+   (défaut 1 jour) re-fetche rang/masteries d'un joueur qui réapparaît avec un
+   snapshot périmé (ou inconnu=0, ex. legacy → auto-guérison). Chaque apparition
+   d'un joueur écrit une nouvelle ligne horodatée → historique de snapshots par
+   joueur dans les parts parquet.
+3. **Join pré-match strict côté features** : `temporal_contexts.apply_pre_match_snapshots`
+   substitue, pour chaque ligne (match M, joueur P), les champs rang/mastery par
+   ceux du snapshot de P fetché **strictement avant** le début de M
+   (`fetched_at < game_creation_timestamp`, même sémantique que les hist_*).
+   Sinon → champs à None + `has_pre_match_snapshot=0`. Les stats du match
+   (kills, win, cs…) ne sont jamais modifiées. Appliqué par défaut dans
+   `run_pipeline(snapshot_policy="pre_match")` ; `"latest"` = ancien comportement.
+
+**Mesure sur la base réelle (1,59 M lignes, 2026-12-23)** : 4,0 % des lignes ont un
+snapshot pré-match ; 1 563 / 159 017 matchs soloQ (0,98 %) ont 10/10 joueurs couverts.
+La couverture est **prospective** : elle croît chaque jour avec la collecte (refresh
+policy). Les matchs anciens gardent hist_*/Elo/stats mais perdent rang/mastery
+(« non classé » dans le prompt) — dégradation honnête, volume préservé. L'API Riot
+ne permettant aucun historique rétrospectif, les matchs d'avant le 19/12/2026 ne
+pourront jamais avoir de snapshot pré-match.

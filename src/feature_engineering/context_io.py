@@ -8,6 +8,13 @@ Source de vérité unique pour lire :
 Les deux sources sont fusionnées et dédoublonnées sur (match_id, puuid) — en cas
 doublon le parquet l'emporte — ce qui rend la transition JSON -> parquet
 transparente et incrémentale.
+
+Horodatage ``fetched_at`` : les parts écrites par le collecteur récent contiennent
+le timestamp exact du fetch rang/mastery. Pour les parts legacy (antérieures au
+champ), ``fetched_at`` est **approximé par le mtime du fichier part** — les
+valeurs rang/mastery d'une part ont été fetchées pendant le run qui l'a écrite,
+donc le mtime (flush) est une borne supérieure raisonnable du fetch. Documenté
+comme approximation ; le join pré-match l'utilise prudemment.
 """
 
 from __future__ import annotations
@@ -49,7 +56,12 @@ def load_player_contexts(
         frames_parquet = []
         for p in parts:
             try:
-                frames_parquet.append(pd.read_parquet(p))
+                part_df = pd.read_parquet(p)
+                if "fetched_at" not in part_df.columns:
+                    # Part legacy : approx du fetch par le mtime du fichier
+                    # (borne supérieure du fetch réel — flush en fin de run).
+                    part_df["fetched_at"] = int(p.stat().st_mtime * 1000)
+                frames_parquet.append(part_df)
             except Exception as e:
                 # Part en cours d'écriture par la collecte concurrente : on la
                 # ignore, elle sera lue au prochain run.
@@ -69,7 +81,11 @@ def load_player_contexts(
         for filepath in json_files:
             try:
                 with open(filepath, "r", encoding="utf-8") as f:
-                    records.append(json.load(f))
+                    rec = json.load(f)
+                if "fetched_at" not in rec:
+                    # Contexte legacy : approx du fetch par le mtime du fichier.
+                    rec["fetched_at"] = int(filepath.stat().st_mtime * 1000)
+                records.append(rec)
             except Exception as e:
                 logger.warning(f"Erreur lecture {filepath.name}: {e}")
         if records:
@@ -83,6 +99,8 @@ def load_player_contexts(
         raise ValueError(f"Aucun contexte joueur trouvé dans {players_dir} ni {parquet_dir}")
 
     df = pd.concat(frames, ignore_index=True)
+    # fetched_at uniforme (toutes les sources l'ont désormais) ; NaN -> 0 = inconnu
+    df["fetched_at"] = df["fetched_at"].fillna(0).astype("int64")
     before = len(df)
     # Le parquet est concaténé en premier : il l'emporte en cas de doublon
     df = df.drop_duplicates(subset=["match_id", "puuid"], keep="first")

@@ -105,9 +105,7 @@ class SlidingWindowBudget:
         async with self._lock:
             while True:
                 now = time.monotonic()
-                self._timestamps = [
-                    t for t in self._timestamps if now - t < self.window_seconds
-                ]
+                self._timestamps = [t for t in self._timestamps if now - t < self.window_seconds]
                 if len(self._timestamps) + n <= self.max_requests:
                     self._timestamps.extend([now] * n)
                     return
@@ -189,6 +187,7 @@ class RegionCollector:
         matches_dir: Path = MATCHES_DIR,
         checkpoint_path: Optional[Path] = None,
         progress_callback: Optional[Callable[[str, int], None]] = None,
+        snapshot_refresh_days: float = 1.0,
     ):
         self.client = client
         self.platform = platform
@@ -233,9 +232,20 @@ class RegionCollector:
         self._mastery_known: set[str] = set()
         self._id_failures: dict[str, int] = {}
 
+        # Refresh policy des snapshots rang/mastery : un joueur qui réapparaît
+        # avec un snapshot plus vieux que snapshot_refresh_days (ou inconnu = 0,
+        # ex. legacy) est re-fetché. Cela construit un historique temporel de
+        # snapshots par joueur dans les parts parquet (une ligne par apparition,
+        # chacune horodatée via fetched_at) — requis pour le join pré-match strict
+        # côté feature engineering (temporal_contexts.apply_pre_match_snapshots).
+        self.snapshot_refresh_ms = int(snapshot_refresh_days * 86_400_000)
+        self._rank_ts_map: dict[str, int] = {}
+        self._mastery_ts_map: dict[str, int] = {}
+
         self.stats = {
             "ranks_fetched": 0,
             "masteries_fetched": 0,
+            "snapshot_refreshes": 0,
             "fetch_failures": 0,
             "matches_collected": 0,
             "matches_completed": 0,
@@ -253,9 +263,7 @@ class RegionCollector:
         try:
             with open(self.matches_dir / f"{match_id}.json", "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return [
-                p.get("puuid", "") for p in data["info"].get("participants", [])
-            ]
+            return [p.get("puuid", "") for p in data["info"].get("participants", [])]
         except Exception as e:
             self.log(f"lecture impossible {match_id} : {e}")
             return None
@@ -308,11 +316,7 @@ class RegionCollector:
             Nombre de matchs sortis des pendings.
         """
         pending = self.state["pending_contexts"]
-        done = [
-            mid
-            for mid, players in pending.items()
-            if self._players_on_disk(mid, players)
-        ]
+        done = [mid for mid, players in pending.items() if self._players_on_disk(mid, players)]
         for mid in done:
             del pending[mid]
             self.stats["matches_completed"] += 1
@@ -344,6 +348,22 @@ class RegionCollector:
         if found:
             self.ranks_map[puuid] = entry
         return found
+
+    def _rank_ts(self, puuid: str) -> int:
+        """Epoch ms du fetch du rang en store (0 = inconnu/legacy), avec cache."""
+        if puuid not in self._rank_ts_map:
+            self._rank_ts_map[puuid] = self.store.get_rank_fetched_at(puuid)
+        return self._rank_ts_map[puuid]
+
+    def _mastery_ts(self, puuid: str) -> int:
+        """Epoch ms du fetch des masteries en store (0 = inconnu/legacy)."""
+        if puuid not in self._mastery_ts_map:
+            self._mastery_ts_map[puuid] = self.store.get_masteries_fetched_at(puuid)
+        return self._mastery_ts_map[puuid]
+
+    def _snapshot_stale(self, ts: int, now_ms: int) -> bool:
+        """True si le snapshot est inconnu (0) ou plus vieux que la refresh policy."""
+        return ts <= 0 or (now_ms - ts) > self.snapshot_refresh_ms
 
     def _has_masteries(self, puuid: str) -> bool:
         if puuid in self._mastery_known:
@@ -421,8 +441,12 @@ class RegionCollector:
                     seen.add(puuid)
                     puuids.append(puuid)
 
-        # 1. Rangs manquants
-        needing_ranks = [p for p in puuids if not self._has_rank(p)]
+        # 1. Rangs manquants OU périmés (refresh policy → historique de snapshots)
+        now_ms = int(time.time() * 1000)
+        had_rank = {p for p in puuids if self._has_rank(p)}
+        needing_ranks = [
+            p for p in puuids if p not in had_rank or self._snapshot_stale(self._rank_ts(p), now_ms)
+        ]
         for j in range(0, len(needing_ranks), self.enrich_batch_size):
             sub = needing_ranks[j : j + self.enrich_batch_size]
             await self.platform_budget.acquire(len(sub))
@@ -435,14 +459,21 @@ class RegionCollector:
                     (e for e in entries if e.get("queueType") == "RANKED_SOLO_5x5"),
                     None,
                 )
-                self.store.set_rank(puuid, soloq)
+                self._rank_ts_map[puuid] = self.store.set_rank(puuid, soloq)
                 self.ranks_map[puuid] = soloq
                 self.stats["ranks_fetched"] += 1
+                if puuid in had_rank:
+                    self.stats["snapshot_refreshes"] += 1
         if needing_ranks:
             self.store.commit()
 
-        # 2. Masteries manquantes
-        needing_masteries = [p for p in puuids if not self._has_masteries(p)]
+        # 2. Masteries manquantes OU périmées
+        now_ms = int(time.time() * 1000)
+        needing_masteries = [
+            p
+            for p in puuids
+            if not self._has_masteries(p) or self._snapshot_stale(self._mastery_ts(p), now_ms)
+        ]
         for j in range(0, len(needing_masteries), self.enrich_batch_size):
             sub = needing_masteries[j : j + self.enrich_batch_size]
             await self.platform_budget.acquire(len(sub))
@@ -451,7 +482,7 @@ class RegionCollector:
                 if masteries is None:
                     self.stats["fetch_failures"] += 1
                     continue
-                self.store.set_masteries(puuid, masteries)
+                self._mastery_ts_map[puuid] = self.store.set_masteries(puuid, masteries)
                 self._mastery_known.add(puuid)
                 self.stats["masteries_fetched"] += 1
         if needing_masteries:
@@ -467,9 +498,7 @@ class RegionCollector:
             ):
                 self.stats["matches_incomplete"] += 1
                 continue  # reste en pending, retenté au run suivant
-            masteries_map = {
-                p: (self.store.get_masteries(p)[1] or {}) for p in players if p
-            }
+            masteries_map = {p: (self.store.get_masteries(p)[1] or {}) for p in players if p}
             for participant in participants:
                 puuid = participant.get("puuid", "")
                 rank_data = self.ranks_map.get(puuid)
@@ -477,8 +506,11 @@ class RegionCollector:
                 mastery_data = masteries_map.get(puuid, {}).get(
                     str(participant.get("championId", 0))
                 )
+                # Horodatage du snapshot de CETTE ligne = max(fetch rang, fetch
+                # masteries) — les deux valeurs sont « aussi récentes que » ce ts.
+                fetched_at = max(self._rank_ts(puuid), self._mastery_ts(puuid))
                 self.writer.write_context(
-                    build_context(participant, info, match_id, rank, mastery_data)
+                    build_context(participant, info, match_id, rank, mastery_data, fetched_at)
                 )
 
     async def retry_pending_contexts(self) -> None:
@@ -657,6 +689,7 @@ class RegionCollector:
             "queue_remaining": len(self.state["summoner_queue"]),
             "ranks_fetched": self.stats["ranks_fetched"],
             "masteries_fetched": self.stats["masteries_fetched"],
+            "snapshot_refreshes": self.stats["snapshot_refreshes"],
             "fetch_failures": self.stats["fetch_failures"],
         }
         self.log(f"terminé : {summary}")
@@ -681,6 +714,16 @@ async def async_main() -> None:
     parser.add_argument("--req-per-window", type=int, default=96)
     parser.add_argument("--window-seconds", type=float, default=120.0)
     parser.add_argument("--matches-per-summoner", type=int, default=20)
+    parser.add_argument(
+        "--snapshot-refresh-days",
+        type=float,
+        default=1.0,
+        help=(
+            "Ré-fetch rang/masteries d'un joueur réapparaissant avec un snapshot "
+            "plus vieux que ce délai (0 = jamais de refresh, défaut 1.0 jour). "
+            "Construit l'historique de snapshots requis pour le join pré-match."
+        ),
+    )
     args = parser.parse_args()
 
     platform = Platform[args.platform]
@@ -699,6 +742,7 @@ async def async_main() -> None:
                     cluster_budget,
                     queue_ids={args.queue},
                     matches_per_summoner=args.matches_per_summoner,
+                    snapshot_refresh_days=args.snapshot_refresh_days,
                 )
                 seeds = await collector.seed_from_ladder(
                     args.seed_tier, args.seed_division, args.seed_pages

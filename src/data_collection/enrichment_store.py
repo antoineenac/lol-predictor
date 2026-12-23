@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -51,6 +52,16 @@ class EnrichmentStore:
                 value TEXT
             );
             """)
+        # Migration : horodatage du fetch de chaque snapshot (epoch ms).
+        # Les lignes existantes reçoivent 0 = « inconnu » (legacy) — elles seront
+        # re-fetchées à la prochaine apparition du joueur (refresh policy).
+        for table in ("ranks", "masteries"):
+            cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            if "fetched_at" not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN fetched_at INTEGER NOT NULL DEFAULT 0"
+                )
+                logger.info(f"Migration : colonne fetched_at ajoutée à {table}")
         self._conn.commit()
 
     def close(self) -> None:
@@ -102,6 +113,34 @@ class EnrichmentStore:
         ).fetchone()
         return row is not None
 
+    def get_rank_fetched_at(self, puuid: str) -> int:
+        """Epoch ms du fetch du rang de ce joueur (0 = absent ou legacy inconnu)."""
+        row = self._conn.execute(
+            "SELECT fetched_at FROM ranks WHERE puuid = ?", (puuid,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def get_masteries_fetched_at(self, puuid: str) -> int:
+        """Epoch ms du fetch des masteries de ce joueur (0 = absent ou legacy)."""
+        row = self._conn.execute(
+            "SELECT fetched_at FROM masteries WHERE puuid = ?", (puuid,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def get_all_rank_fetched_ats(self) -> dict[str, int]:
+        """Charge tous les horodatages de fetch des rangs (puuid -> epoch ms)."""
+        return {
+            puuid: int(ts)
+            for puuid, ts in self._conn.execute("SELECT puuid, fetched_at FROM ranks")
+        }
+
+    def get_all_masteries_fetched_ats(self) -> dict[str, int]:
+        """Charge tous les horodatages de fetch des masteries."""
+        return {
+            puuid: int(ts)
+            for puuid, ts in self._conn.execute("SELECT puuid, fetched_at FROM masteries")
+        }
+
     def count_ranks(self) -> int:
         """Nombre de joueurs avec un rang en base."""
         return self._conn.execute("SELECT COUNT(*) FROM ranks").fetchone()[0]
@@ -114,27 +153,40 @@ class EnrichmentStore:
     # Écritures (incrémentales — commit explicite par batch)
     # ------------------------------------------------------------------
 
-    def set_rank(self, puuid: str, entry: Optional[dict]) -> None:
-        """Enregistre le rang soloQ d'un joueur (None = unranked, déjà fetché)."""
-        self._conn.execute(
-            "INSERT OR REPLACE INTO ranks (puuid, entry) VALUES (?, ?)",
-            (puuid, json.dumps(entry)),
-        )
+    def set_rank(self, puuid: str, entry: Optional[dict], fetched_at: Optional[int] = None) -> int:
+        """Enregistre le rang soloQ d'un joueur (None = unranked, déjà fetché).
 
-    def set_masteries(self, puuid: str, masteries: list[dict]) -> None:
+        Returns:
+            L'epoch ms du fetch enregistré (horodate le snapshot).
+        """
+        ts = int(fetched_at if fetched_at is not None else time.time() * 1000)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO ranks (puuid, entry, fetched_at) VALUES (?, ?, ?)",
+            (puuid, json.dumps(entry), ts),
+        )
+        return ts
+
+    def set_masteries(
+        self, puuid: str, masteries: list[dict], fetched_at: Optional[int] = None
+    ) -> int:
         """Enregistre les masteries d'un joueur (liste brute de l'API).
 
         Seuls les champs de MASTERY_FIELDS sont conservés, indexés par championId.
+
+        Returns:
+            L'epoch ms du fetch enregistré (horodate le snapshot).
         """
         compact = {
             str(m["championId"]): {f: m.get(f) for f in MASTERY_FIELDS}
             for m in masteries
             if "championId" in m
         }
+        ts = int(fetched_at if fetched_at is not None else time.time() * 1000)
         self._conn.execute(
-            "INSERT OR REPLACE INTO masteries (puuid, data) VALUES (?, ?)",
-            (puuid, json.dumps(compact)),
+            "INSERT OR REPLACE INTO masteries (puuid, data, fetched_at) VALUES (?, ?, ?)",
+            (puuid, json.dumps(compact), ts),
         )
+        return ts
 
     def commit(self) -> None:
         """Valide les écritures en attente (à appeler après chaque batch)."""

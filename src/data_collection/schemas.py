@@ -10,10 +10,10 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-
 # ---------------------------------------------------------------------------
 # Summoner-V4
 # ---------------------------------------------------------------------------
+
 
 class SummonerDTO(BaseModel):
     """Réponse de /lol/summoner/v4/summoners/by-puuid/{puuid}.
@@ -25,7 +25,9 @@ class SummonerDTO(BaseModel):
 
     puuid: str = Field(description="Encrypted PUUID")
     id: Optional[str] = Field(default=None, description="Encrypted summoner ID (retiré récemment)")
-    accountId: Optional[str] = Field(default=None, description="Encrypted account ID (retiré récemment)")
+    accountId: Optional[str] = Field(
+        default=None, description="Encrypted account ID (retiré récemment)"
+    )
     name: Optional[str] = Field(default=None, description="Summoner name (retiré récemment)")
     profileIconId: Optional[int] = Field(default=None, description="ID of the summoner icon")
     summonerLevel: int = Field(description="Summoner level")
@@ -34,6 +36,7 @@ class SummonerDTO(BaseModel):
 # ---------------------------------------------------------------------------
 # League-V4
 # ---------------------------------------------------------------------------
+
 
 class LeagueEntryDTO(BaseModel):
     """Une entrée de ligue (rang) d'un joueur.
@@ -44,12 +47,18 @@ class LeagueEntryDTO(BaseModel):
     """
 
     queueType: str = Field(description="RANKED_SOLO_5x5, RANKED_FLEX_SR, etc.")
-    tier: str = Field(description="IRON, BRONZE, SILVER, GOLD, PLATINUM, EMERALD, DIAMOND, MASTER, GRANDMASTER, CHALLENGER")
+    tier: str = Field(
+        description="IRON, BRONZE, SILVER, GOLD, PLATINUM, EMERALD, DIAMOND, MASTER, GRANDMASTER, CHALLENGER"
+    )
     rank: str = Field(description="IV, III, II, I (ou vide pour Master+)")
     puuid: Optional[str] = Field(default=None, description="Encrypted PUUID")
     leagueId: Optional[str] = Field(default=None, description="League ID (retiré récemment)")
-    summonerId: Optional[str] = Field(default=None, description="Encrypted summoner ID (retiré récemment)")
-    summonerName: Optional[str] = Field(default=None, description="Summoner name (retiré récemment)")
+    summonerId: Optional[str] = Field(
+        default=None, description="Encrypted summoner ID (retiré récemment)"
+    )
+    summonerName: Optional[str] = Field(
+        default=None, description="Summoner name (retiré récemment)"
+    )
     leaguePoints: int = Field(description="LP dans la division")
     wins: int = Field(description="Nombre de victoires")
     losses: int = Field(description="Nombre de défaites")
@@ -68,9 +77,16 @@ class LeagueEntryDTO(BaseModel):
     def tier_numeric(self) -> int:
         """Encode le tier en valeur ordinale pour le ML."""
         tiers = {
-            "IRON": 0, "BRONZE": 1, "SILVER": 2, "GOLD": 3,
-            "PLATINUM": 4, "EMERALD": 5, "DIAMOND": 6,
-            "MASTER": 7, "GRANDMASTER": 8, "CHALLENGER": 9,
+            "IRON": 0,
+            "BRONZE": 1,
+            "SILVER": 2,
+            "GOLD": 3,
+            "PLATINUM": 4,
+            "EMERALD": 5,
+            "DIAMOND": 6,
+            "MASTER": 7,
+            "GRANDMASTER": 8,
+            "CHALLENGER": 9,
         }
         return tiers.get(self.tier.upper(), -1)
 
@@ -78,6 +94,7 @@ class LeagueEntryDTO(BaseModel):
 # ---------------------------------------------------------------------------
 # Champion-Mastery-V4
 # ---------------------------------------------------------------------------
+
 
 class ChampionMasteryDTO(BaseModel):
     """Mastery d'un joueur sur un champion."""
@@ -97,6 +114,7 @@ class ChampionMasteryDTO(BaseModel):
 # ---------------------------------------------------------------------------
 # Match-V5
 # ---------------------------------------------------------------------------
+
 
 class MatchMetadataDTO(BaseModel):
     """Métadonnées d'un match."""
@@ -143,7 +161,7 @@ class ParticipantDTO(BaseModel):
     teamPosition: str = Field(description="TOP, JUNGLE, MIDDLE, BOTTOM, UTILITY")
     individualPosition: str = Field(default="", description="Position déclarée avant le match")
     role: str = Field(default="", description="Rôle (solo, duo, etc.)")
-    
+
     # Stats de combat
     kills: int = 0
     deaths: int = 0
@@ -154,7 +172,7 @@ class ParticipantDTO(BaseModel):
     totalDamageDealtToChampions: int = 0
     visionScore: int = 0
     wardsPlaced: int = 0
-    
+
     # Items (0 = pas d'item)
     item0: int = 0
     item1: int = 0
@@ -163,17 +181,17 @@ class ParticipantDTO(BaseModel):
     item4: int = 0
     item5: int = 0
     item6: int = 0  # trinket
-    
+
     # Sorts d'invocateur
     summoner1Id: int = 0
     summoner2Id: int = 0
-    
+
     # Runes
     perks: Optional[PerksDTO] = None
-    
+
     # Résultat
     win: bool = Field(description="True si l'équipe a gagné")
-    
+
     # Challenges (stats avancées, optionnel)
     challenges: Optional[dict] = None
 
@@ -200,10 +218,10 @@ class TeamDTO(BaseModel):
 
     teamId: int = Field(description="100 = blue, 200 = red")
     win: bool
-    
+
     # Objectives (dragons, barons, tours...)
     objectives: Optional[dict] = None
-    
+
     # Bans
     bans: list[dict] = Field(default_factory=list)
 
@@ -279,6 +297,7 @@ class MatchDTO(BaseModel):
 # Schémas internes au projet (données enrichies)
 # ---------------------------------------------------------------------------
 
+
 class PlayerMatchContext(BaseModel):
     """Contexte enrichi d'un joueur pour un match (agrège plusieurs endpoints).
 
@@ -289,24 +308,24 @@ class PlayerMatchContext(BaseModel):
     # Identifiants
     puuid: str
     match_id: str
-    
+
     # Infos match
     champion_id: int
     champion_name: str
     team_id: int  # 100 = blue, 200 = red
     team_position: str
     win: bool
-    
+
     # Rang AVANT le match (récupéré via League-V4)
     rank_tier: Optional[str] = None
     rank_division: Optional[str] = None
     rank_lp: Optional[int] = None
     rank_tier_numeric: Optional[int] = None
-    
+
     # Mastery AVANT le match (récupéré via Champion-Mastery-V4)
     champion_mastery_level: Optional[int] = None
     champion_mastery_points: Optional[int] = None
-    
+
     # Stats du match (pour calcul de features historiques)
     kills: int = 0
     deaths: int = 0
@@ -316,11 +335,16 @@ class PlayerMatchContext(BaseModel):
     damage_to_champions: int = 0
     vision_score: int = 0
     game_duration_seconds: int = 0
-    
+
     # Contexte
     patch_version: str = ""
     queue_id: int = 0
     game_creation_timestamp: int = 0
+
+    # Horodatage (epoch ms) du fetch des valeurs rang/mastery de CETTE ligne.
+    # 0 = inconnu (lignes legacy écrites avant l'introduction du champ).
+    # Permet le join « snapshot strictement pré-match » dans temporal_contexts.
+    fetched_at: int = 0
 
 
 class MatchCollectionCheckpoint(BaseModel):
