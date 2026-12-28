@@ -120,6 +120,11 @@ def restrict_to_match_ids_file(dataset: pd.DataFrame, ids_path: Path) -> pd.Data
     Utilisé pour construire une variante (ex. snapshots stricts) sur EXACTEMENT
     la même population qu'un dataset figé de référence — condition d'un A/B
     propre (mêmes matchs, seule la policy de snapshots change).
+
+    Toute différence de population est FATALE (ValueError) : une variante
+    « appariée » avec des matchs en plus ou en moins n'est plus appariée, et
+    un simple warning laisserait passer une dérive silencieuse (défaut relevé
+    en review JEV).
     """
     ids = set(Path(ids_path).read_text(encoding="utf-8").split())
     before = len(dataset)
@@ -129,26 +134,13 @@ def restrict_to_match_ids_file(dataset: pd.DataFrame, ids_path: Path) -> pd.Data
         f"{len(out):,}/{before:,} conservés ({len(ids):,} ids dans le fichier)"
     )
     if len(out) != len(ids):
-        logger.warning(
-            f"Population différente du fichier de référence : {len(out)} lignes "
-            f"pour {len(ids)} ids — vérifier les filtres amont"
+        missing = ids - set(out["match_id"])
+        raise ValueError(
+            f"Population différente du fichier de référence {Path(ids_path).name} : "
+            f"{len(out)} lignes pour {len(ids)} ids ({len(missing)} ids absents, "
+            f"ex. {sorted(missing)[:3]}) — variante NON appariée, build avorté"
         )
     return out
-
-
-def write_match_ids_sidecar(dataset: pd.DataFrame, output_path: Path) -> Path:
-    """Écrit le mapping match_id aligné ligne-à-ligne avec le JSONL exporté.
-
-    Le JSONL ne contient ni match_id ni timestamp (schéma figé) ; ce sidecar
-    `<nom>.match_ids.txt` (1 match_id par ligne, dans le même ordre) permet aux
-    consommateurs de revérifier le mapping temporel et d'apparier des variantes.
-    """
-    sidecar = output_path.with_suffix(".match_ids.txt")
-    sidecar.write_text(
-        "\n".join(dataset["match_id"].astype(str)) + "\n", encoding="utf-8"
-    )
-    logger.info(f"Sidecar match_ids aligné : {sidecar.name} ({len(dataset):,} lignes)")
-    return sidecar
 
 
 def build_jev_dataset(
@@ -311,14 +303,27 @@ def build_jev_dataset(
     #    15 % derniers → validation sur les matchs les plus récents)
     dataset = dataset.sort_values("game_creation_timestamp").reset_index(drop=True)
 
-    # 5. Export JSONL option B
+    # 5. Export JSONL option B + sidecar match_ids écrit DANS la même boucle
+    #    (alignement ligne-à-ligne garanti par construction, même si des
+    #    exemples contaminés sont sautés — défaut relevé en review JEV).
     if job is not None:
         job.set_progress(0.9, f"Export de {len(dataset):,} exemples JEV…")
-    n = export_jev_dataset(dataset, output_path, include_structured=True)
+    sidecar_path = output_path.with_suffix(".match_ids.txt")
+    n = export_jev_dataset(
+        dataset,
+        output_path,
+        include_structured=True,
+        match_ids_sidecar_path=sidecar_path,
+    )
 
-    # Sidecar match_ids aligné ligne-à-ligne (le JSONL n'a ni match_id ni
-    # timestamp) — mapping temporel vérifiable + appariement de variantes.
-    write_match_ids_sidecar(dataset, output_path)
+    # Vérification post-export : le sidecar doit avoir exactement n lignes
+    # (ceinture + bretelles au-dessus de l'alignement par construction).
+    sidecar_lines = sum(1 for _ in open(sidecar_path, encoding="utf-8"))
+    if sidecar_lines != n:
+        raise ValueError(
+            f"Sidecar désaligné : {sidecar_lines} lignes pour {n} exemples exportés"
+        )
+    logger.info(f"Sidecar match_ids aligné : {sidecar_path.name} ({n:,} lignes)")
 
     # 6. Statistiques
     blue_rate = dataset["blue_win"].mean()

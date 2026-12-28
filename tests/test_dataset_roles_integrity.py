@@ -21,12 +21,12 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from scripts.build_jev_dataset import (
     build_jev_dataset,
     filter_complete_roles,
     restrict_to_match_ids_file,
-    write_match_ids_sidecar,
 )
 from src.feature_engineering.champion_features import (
     _participant_role_key,
@@ -253,12 +253,43 @@ def test_export_saute_exemples_contamines(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sidecar_match_ids_aligne(tmp_path: Path) -> None:
-    df = pd.DataFrame({"match_id": ["A_1", "B_2", "C_3"]})
-    out = tmp_path / "dataset.jsonl"
-    sidecar = write_match_ids_sidecar(df, out)
-    assert sidecar.name == "dataset.match_ids.txt"
-    assert sidecar.read_text(encoding="utf-8").splitlines() == ["A_1", "B_2", "C_3"]
+def test_sidecar_aligne_meme_si_exemples_sautes(tmp_path: Path) -> None:
+    """Reproduction du défaut relevé en review JEV : avec des exemples contaminés
+    sautés par l'export, le sidecar doit rester aligné ligne-à-ligne avec le JSONL
+    (écrit dans la même boucle, pas depuis le DataFrame complet)."""
+    clean = _clean_row("M1")
+    nan_prompt = _clean_row("M2")
+    nan_prompt["blue_utility_champion_name"] = float("nan")
+    nonfinite = _clean_row("M3")
+    nonfinite["diff_rank_score_mean"] = float("nan")
+
+    out = tmp_path / "out.jsonl"
+    sidecar = tmp_path / "out.match_ids.txt"
+    n = export_jev_dataset(
+        pd.DataFrame([clean, nan_prompt, nonfinite]),
+        out,
+        match_ids_sidecar_path=sidecar,
+    )
+
+    assert n == 1  # 2 contaminés sautés
+    jsonl_lines = out.read_text(encoding="utf-8").strip().splitlines()
+    sidecar_lines = sidecar.read_text(encoding="utf-8").strip().splitlines()
+    assert len(jsonl_lines) == 1
+    assert sidecar_lines == ["M1"]  # aligné : 1 ligne, le bon match_id
+    assert json.loads(jsonl_lines[0])["numeric_features"]  # exemple bien formé
+
+
+def test_sidecar_sans_match_id_echoue(tmp_path: Path) -> None:
+    """Sidecar demandé mais match_id absent → ValueError (pas de sidecar
+    silencieusement désaligné)."""
+    row = _clean_row("M1")
+    del row["match_id"]
+    with pytest.raises(ValueError, match="match_id"):
+        export_jev_dataset(
+            pd.DataFrame([row]),
+            tmp_path / "out.jsonl",
+            match_ids_sidecar_path=tmp_path / "out.match_ids.txt",
+        )
 
 
 def test_restrict_to_match_ids_file(tmp_path: Path) -> None:
@@ -268,6 +299,16 @@ def test_restrict_to_match_ids_file(tmp_path: Path) -> None:
     out = restrict_to_match_ids_file(df, ids_file)
     assert out["match_id"].tolist() == ["A_1", "C_3"]
     assert out["x"].tolist() == [1, 3]
+
+
+def test_restrict_population_different_est_fatale(tmp_path: Path) -> None:
+    """Défaut review JEV : des ids manquants ne doivent plus être un simple
+    warning — une variante non appariée doit avorter (ValueError)."""
+    ids_file = tmp_path / "ref.match_ids.txt"
+    ids_file.write_text("A_1\nZ_9\n", encoding="utf-8")  # Z_9 absent du dataset
+    df = pd.DataFrame({"match_id": ["A_1", "B_2"]})
+    with pytest.raises(ValueError, match="NON appariée"):
+        restrict_to_match_ids_file(df, ids_file)
 
 
 def test_defauts_variantes_appairées() -> None:

@@ -255,6 +255,7 @@ def export_jev_dataset(
     output_path: Path,
     include_features: bool = True,
     include_structured: bool = True,
+    match_ids_sidecar_path: Path | None = None,
 ) -> int:
     """Exporte le dataset au format JSONL pour le fine-tuning JEV.
 
@@ -265,6 +266,13 @@ def export_jev_dataset(
             le prompt (en plus de la description texte).
         include_structured: Si True (option B), injecte le bloc JSON de
             features clés dans le prompt.
+        match_ids_sidecar_path: Si fourni, écrit un sidecar « 1 match_id par
+            ligne » **dans la même boucle** que le JSONL — l'alignement
+            ligne-à-ligne est garanti par construction, y compris quand des
+            exemples contaminés sont sautés (défaut relevé en review JEV :
+            un sidecar écrit depuis le DataFrame complet se désaligne dès
+            qu'un exemple est sauté). Lève ValueError si une ligne exportée
+            n'a pas de match_id (mieux vaut échouer que désaligner).
 
     Returns:
         Nombre d'exemples exportés.
@@ -276,35 +284,53 @@ def export_jev_dataset(
     """
     count = 0
     skipped_contaminated = 0
-    with open(output_path, "w", encoding="utf-8") as f:
-        for row in dataset.to_dict(orient="records"):
-            example = format_training_example(row, include_structured=include_structured)
+    sidecar_f = (
+        open(match_ids_sidecar_path, "w", encoding="utf-8")
+        if match_ids_sidecar_path is not None
+        else None
+    )
+    try:
+        with open(output_path, "w", encoding="utf-8") as f:
+            for row in dataset.to_dict(orient="records"):
+                example = format_training_example(row, include_structured=include_structured)
 
-            if include_features:
-                # Ajoute un bloc de features numériques structurées
-                numeric_features = {
-                    k: v
-                    for k, v in row.items()
-                    if isinstance(v, (int, float)) and is_exportable_numeric_key(k)
-                }
-                example["numeric_features"] = numeric_features
+                if include_features:
+                    # Ajoute un bloc de features numériques structurées
+                    numeric_features = {
+                        k: v
+                        for k, v in row.items()
+                        if isinstance(v, (int, float)) and is_exportable_numeric_key(k)
+                    }
+                    example["numeric_features"] = numeric_features
 
-            # Garde-fou anti-contamination (bug « nan » des rôles incomplets,
-            # détecté par l'audit de la session JEV sur le figé 2026-12-27) :
-            # on ne doit JAMAIS exporter un prompt avec « nan » ni des
-            # features non finies — on saute l'exemple et on le compte.
-            contaminated = bool(NAN_PROMPT_RE.search(example["input"]))
-            if include_features and not contaminated:
-                contaminated = any(
-                    isinstance(v, float) and not math.isfinite(v)
-                    for v in example["numeric_features"].values()
-                )
-            if contaminated:
-                skipped_contaminated += 1
-                continue
+                # Garde-fou anti-contamination (bug « nan » des rôles incomplets,
+                # détecté par l'audit de la session JEV sur le figé 2026-12-27) :
+                # on ne doit JAMAIS exporter un prompt avec « nan » ni des
+                # features non finies — on saute l'exemple et on le compte.
+                contaminated = bool(NAN_PROMPT_RE.search(example["input"]))
+                if include_features and not contaminated:
+                    contaminated = any(
+                        isinstance(v, float) and not math.isfinite(v)
+                        for v in example["numeric_features"].values()
+                    )
+                if contaminated:
+                    skipped_contaminated += 1
+                    continue
 
-            f.write(json.dumps(example, ensure_ascii=False) + "\n")
-            count += 1
+                f.write(json.dumps(example, ensure_ascii=False) + "\n")
+                if sidecar_f is not None:
+                    match_id = row.get("match_id")
+                    if match_id is None or (isinstance(match_id, float) and pd.isna(match_id)):
+                        raise ValueError(
+                            "Sidecar match_ids demandé mais une ligne exportée n'a "
+                            f"pas de match_id (ligne {count}) — export avorté pour "
+                            "ne pas produire un sidecar désaligné"
+                        )
+                    sidecar_f.write(f"{match_id}\n")
+                count += 1
+    finally:
+        if sidecar_f is not None:
+            sidecar_f.close()
 
     if skipped_contaminated:
         logger.warning(
