@@ -186,14 +186,8 @@ def build_jev_dataset(
     # les colonnes *_name, le bloc structuré est donc inchangé.
     # parquet_suffix (ex: "_strict") permet de lire/écrire une variante sans
     # écraser les parquets de référence.
-    features_path = DATA_PROCESSED / f"match_features_full{suffix}{parquet_suffix}.parquet"
-    if not features_path.exists():
-        fallback = DATA_PROCESSED / f"match_dataset{suffix}{parquet_suffix}.parquet"
-        logger.warning(
-            f"{features_path.name} absent — repli sur {fallback.name} "
-            "(les prompts auront des noms de champions « Inconnu »)"
-        )
-        features_path = fallback
+    full_path = DATA_PROCESSED / f"match_features_full{suffix}{parquet_suffix}.parquet"
+    fallback_path = DATA_PROCESSED / f"match_dataset{suffix}{parquet_suffix}.parquet"
     # Suffixe de sortie aligné sur le filtre : --min-rank MASTER ne doit pas
     # écraser le dataset complet non filtré.
     if output_name is None:
@@ -216,10 +210,28 @@ def build_jev_dataset(
             snapshot_grace_hours=snapshot_grace_hours,
             output_suffix=parquet_suffix,
         )
+
+    # 2. Résolution du parquet À LIRE — après le pipeline : une variante fraîche
+    #    (ex. --parquet-suffix _strict) n'a aucun parquet au départ, le pipeline
+    #    vient de créer match_features_full<suffixe>.parquet. Choisir le repli
+    #    AVANT le pipeline lirait match_dataset (sans *_champion_name) → prompts
+    #    « Inconnu » (bug évité de justesse sur le build strict).
+    if full_path.exists():
+        features_path = full_path
+    elif fallback_path.exists():
+        logger.warning(
+            f"{full_path.name} absent — repli sur {fallback_path.name} "
+            "(les prompts auront des noms de champions « Inconnu »)"
+        )
+        features_path = fallback_path
     else:
+        raise FileNotFoundError(
+            f"Ni {full_path.name} ni {fallback_path.name} — pipeline non lancé ?"
+        )
+    if skip_pipeline:
         logger.info(f"Pipeline sauté — réexport depuis {features_path}")
 
-    # 2. Chargement du dataset de features
+    # 3. Chargement du dataset de features
     dataset = pd.read_parquet(features_path)
     logger.info(f"Dataset features : {len(dataset):,} matchs × {len(dataset.columns)} colonnes")
 

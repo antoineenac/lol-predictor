@@ -316,3 +316,58 @@ def test_defauts_variantes_appairées() -> None:
     # Pas de restriction ni de suffixe par défaut (comportement inchangé)
     assert sig.parameters["parquet_suffix"].default == ""
     assert sig.parameters["restrict_to_match_ids"].default is None
+
+
+def test_variante_fraiche_lit_le_parquet_full(tmp_path: Path, monkeypatch) -> None:
+    """Régression : une variante fraîche (--parquet-suffix, aucun parquet au
+    départ) doit lire le match_features_full CRÉÉ par le pipeline, pas le repli
+    match_dataset (sans *_champion_name → prompts « Inconnu »). Le repli était
+    résolu AVANT le pipeline : bug évité de justesse sur le build strict."""
+    import scripts.build_jev_dataset as builder
+
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    raw = tmp_path / "raw"
+    raw.mkdir()
+
+    def fake_run_pipeline(raw_dir, output_dir, **kwargs):
+        suffix = kwargs.get("output_suffix", "")
+        row = {
+            "match_id": "M1",
+            "queue_id": 420,
+            "blue_win": 1,
+            "game_creation_timestamp": 1700000000000,
+            "patch_version": "14.1",
+            "blue_roles_filled": 5,
+            "red_roles_filled": 5,
+        }
+        for side in ("blue", "red"):
+            for role in ROLES:
+                row[f"{side}_{role}_champion_id"] = 1
+                row[f"{side}_{role}_champion_name"] = "Ahri"
+        full = pd.DataFrame([row])
+        full.to_parquet(output_dir / f"match_features_full{suffix}.parquet", index=False)
+        ml = full.drop(columns=[c for c in full.columns if c.endswith("_name")])
+        ml.to_parquet(output_dir / f"match_dataset{suffix}.parquet", index=False)
+        return full
+
+    def fake_load_contexts(_dir):
+        return pd.DataFrame(
+            {"match_id": ["M1"] * 10, "puuid": [f"p{i}" for i in range(10)]}
+        )
+
+    monkeypatch.setattr(builder, "DATA_PROCESSED", processed)
+    monkeypatch.setattr(builder, "DATA_RAW", raw)
+    monkeypatch.setattr(builder, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(builder, "load_player_contexts", fake_load_contexts)
+
+    out = builder.build_jev_dataset(
+        skip_pipeline=False, output_name="variant.jsonl", parquet_suffix="_strict"
+    )
+
+    line = out.read_text(encoding="utf-8").strip().splitlines()[0]
+    example = json.loads(line)
+    assert "Inconnu" not in example["input"]  # vrais noms de champions lus
+    assert "Ahri" in example["input"]
+    sidecar = out.with_suffix(".match_ids.txt")
+    assert sidecar.read_text(encoding="utf-8").strip() == "M1"
