@@ -190,3 +190,32 @@ constant, tri temporel).
   pre_match + grâce 24 h + 10/10 contexte + rôles complets).
 - Communiqué à la session JEV (`8d7ea88f`) comme nouvelle référence ; les loaders
   attendant l'ancien SHA/299 features doivent être reconfigurés (versionnés).
+
+## Variante stricte appariée (2026-12-28, build `…202128-44a70f`) — pour validation confirmatoire A/B
+
+Construite sur **exactement les mêmes 348 988 match_ids** que le figé v3
+(`--restrict-to-match-ids` + `--parquet-suffix _strict` + `--strict-snapshots`,
+commit `ea9d3b4` + fixes `f9c602d`/`472f70c`/`4b4f31b`) :
+
+- **Fichier** : `data/processed/jev_dataset_strict_20261228.jsonl` — 4,09 Go,
+  sha256 `9c9ee48dd245a04d238b2ec6ebf291e084e0023948dd3800aff16d2cc22033a6`
+  (distinct du v3, normal : valeurs de snapshots différentes).
+- **Sidecar** : `jev_dataset_strict_20261228.match_ids.txt`, sha256
+  `b77b924e2eda961973c1451ecda7d93efe237ceb4a5542672b9acbff19adb741` =
+  **byte-identique au sidecar v3** (`cmp` passé) → appariement prouvé
+  (mêmes IDs, même ordre temporel).
+- Snapshots **strictement pré-début de match** (zéro grâce, zéro fuite LP) :
+  seuil temporel = début du match, pas fin + 24 h.
+- Validation complète : 348 988 lignes, 290 features constantes, 49,09 % blue,
+  0 « nan », 0 « Inconnu », 0 clé junk/missingness, 0 valeur non finie,
+  tri temporel OK (747 patches, 0 décroissance), 0 exemple sauté à l'export.
+- Parquet grace24h de référence **inchangé** (sha `07bb7ad1…d88` vérifié après
+  build) ; parquet strict écrit à part : `match_features_full_strict.parquet`.
+- **Couverture comparée** (mêmes matchs) : prompts avec ≥1 rang réel
+  20,49 % (71 516) en grâce 24 h vs **15,79 % (55 102)** en strict ;
+  `diff_rank_score_mean` non nul : 19,48 % vs 14,47 %. La grâce 24 h apporte
+  ~4,7 points de couverture pour le prix de la fuite LP ~±20-30 acceptée.
+- Usage convenu avec la session JEV : **v3 grace24h = référence de
+  développement**, variante stricte = **validation confirmatoire** (A/B à
+  population identique). La session JEV revérifie indépendamment les artefacts
+  avant toute utilisation.
