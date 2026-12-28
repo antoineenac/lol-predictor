@@ -211,6 +211,7 @@ def run_pipeline(
     progress_callback: Callable[[float, str], None] | None = None,
     snapshot_policy: str = "pre_match",
     max_snapshot_age_days: float | None = None,
+    snapshot_grace_hours: float | None = None,
 ) -> pd.DataFrame:
     """Exécute le pipeline complet et sauvegarde le dataset.
 
@@ -228,6 +229,10 @@ def run_pipeline(
             comportement historique (snapshot au moment de la collecte).
         max_snapshot_age_days: Borne optionnelle sur l'âge du snapshot pré-match
             utilisé (None = pas de borne).
+        snapshot_grace_hours: Grâce optionnelle APRÈS la fin du match (ex: 24 =
+            un snapshot fetché jusqu'à 24 h après la fin qualifie). Trade-off
+            documenté : le snapshot inclut alors le delta LP du match (~±20-30 LP)
+            = fuite faible du label, acceptée explicitement. None = strict.
     """
 
     def report(progress: float, message: str) -> None:
@@ -251,7 +256,12 @@ def run_pipeline(
             from temporal_contexts import apply_pre_match_snapshots
 
         max_age_ms = int(max_snapshot_age_days * 86_400_000) if max_snapshot_age_days else None
-        contexts = apply_pre_match_snapshots(contexts, max_snapshot_age_ms=max_age_ms)
+        grace_ms = (
+            int(snapshot_grace_hours * 3_600_000) if snapshot_grace_hours is not None else None
+        )
+        contexts = apply_pre_match_snapshots(
+            contexts, max_snapshot_age_ms=max_age_ms, post_match_grace_ms=grace_ms
+        )
     elif snapshot_policy != "latest":
         raise ValueError(f"snapshot_policy inconnu : {snapshot_policy!r}")
 
@@ -334,6 +344,16 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--snapshot-grace-hours",
+        type=float,
+        default=None,
+        help=(
+            "Grâce après la FIN du match (ex: 24) : un snapshot fetché jusqu'à N h "
+            "après la fin qualifie. Inclut le delta LP du match (fuite faible "
+            "acceptée). Défaut: None = strict pré-début."
+        ),
+    )
+    parser.add_argument(
         "--launched-by",
         type=str,
         default=None,
@@ -347,13 +367,18 @@ if __name__ == "__main__":
         track_job = None  # Exécution directe hors package : pas de tracking
 
     if track_job is None:
-        run_pipeline(min_rank_tier=args.min_rank, snapshot_policy=args.snapshot_policy)
+        run_pipeline(
+            min_rank_tier=args.min_rank,
+            snapshot_policy=args.snapshot_policy,
+            snapshot_grace_hours=args.snapshot_grace_hours,
+        )
     else:
         with track_job(
             script="feature_engineering.pipeline",
             objective=(
                 f"Feature engineering sur data/raw (min_rank={args.min_rank or 'aucun'}, "
-                f"snapshots={args.snapshot_policy})"
+                f"snapshots={args.snapshot_policy}"
+                f"{f', grâce={args.snapshot_grace_hours}h' if args.snapshot_grace_hours else ''})"
             ),
             launched_by=args.launched_by,
         ) as job:
@@ -361,4 +386,5 @@ if __name__ == "__main__":
                 min_rank_tier=args.min_rank,
                 progress_callback=job.set_progress,
                 snapshot_policy=args.snapshot_policy,
+                snapshot_grace_hours=args.snapshot_grace_hours,
             )

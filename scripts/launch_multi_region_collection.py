@@ -145,6 +145,7 @@ async def run_region(
         max_queue_size=args.max_queue_size,
         progress_callback=on_progress,
         snapshot_refresh_days=args.snapshot_refresh_days,
+        max_match_age_hours=args.max_match_age_hours,
     )
     seeds = await collector.seed_from_ladder(args.seed_tier, args.seed_division, args.seed_pages)
     return await collector.run(seeds, args.max_matches_per_region)
@@ -280,6 +281,16 @@ def main() -> None:
             "Ré-fetch rang/masteries d'un joueur réapparaissant avec un snapshot "
             "plus vieux que ce délai (défaut 1.0 jour). Construit l'historique de "
             "snapshots horodatés requis pour le join pré-match anti-leakage."
+        ),
+    )
+    parser.add_argument(
+        "--max-match-age-hours",
+        type=float,
+        default=None,
+        help=(
+            "Ne collecter que les matchs de moins de N heures (ex: 24 = dernières "
+            "24 h, filtre startTime glissant côté API). Défaut: None = backfill "
+            "historique inclus."
         ),
     )
     parser.add_argument("--launched-by", type=str, default="agent:performance")

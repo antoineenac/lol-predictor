@@ -21,11 +21,13 @@ def _row(
     tier: str | None,
     mastery: int | None,
     kills: int = 0,
+    duration_s: int = 1800,
 ) -> dict:
     return {
         "match_id": match_id,
         "puuid": puuid,
         "game_creation_timestamp": ts,
+        "game_duration_seconds": duration_s,
         "fetched_at": fetched_at,
         "rank_tier": tier,
         "rank_division": "I" if tier else None,
@@ -211,3 +213,51 @@ class TestTeamCoverageAggregation:
         df = self._player_rows().drop(columns=["has_pre_match_snapshot"])
         out = aggregate_team_features(df)
         assert "blue_pre_match_coverage" not in out.columns
+
+
+class TestPostMatchGrace:
+    """Fenêtre de grâce après la FIN du match (fuite LP acceptée explicitement).
+    Toutes les valeurs temporelles sont en millisecondes (comme game_creation_timestamp)."""
+
+    def test_strict_excludes_post_match_fetch(self) -> None:
+        """Sans grâce : un fetch après le début du match ne qualifie pas."""
+        # Match de 1 000 000 à 2 800 000 (durée 1800 s) ; fetch à 3 600 000 (après la fin)
+        df = _df([_row("M1", "P1", ts=1_000_000, fetched_at=3_600_000, tier="GOLD",
+                       mastery=5, duration_s=1800)])
+        out = apply_pre_match_snapshots(df)
+        assert out.iloc[0]["has_pre_match_snapshot"] == 0
+
+    def test_grace_includes_post_match_fetch_within_window(self) -> None:
+        """Avec grâce de 2 h après la fin : le fetch à 3 600 000 qualifie
+        (seuil = 1 000 000 + 1 800 000 + 7 200 000 = 10 000 000 > 3 600 000)."""
+        df = _df([_row("M1", "P1", ts=1_000_000, fetched_at=3_600_000, tier="GOLD",
+                       mastery=5, duration_s=1800)])
+        out = apply_pre_match_snapshots(df, post_match_grace_ms=7_200_000)
+        r = out.iloc[0]
+        assert r["has_pre_match_snapshot"] == 1
+        assert r["rank_tier"] == "GOLD"
+
+    def test_grace_still_excludes_beyond_window(self) -> None:
+        """Avec grâce de 2 h : un fetch à 20 000 000 (> seuil 10 000 000) reste exclu."""
+        df = _df([_row("M1", "P1", ts=1_000_000, fetched_at=20_000_000, tier="GOLD",
+                       mastery=5, duration_s=1800)])
+        out = apply_pre_match_snapshots(df, post_match_grace_ms=7_200_000)
+        assert out.iloc[0]["has_pre_match_snapshot"] == 0
+
+    def test_grace_picks_latest_qualifying_snapshot(self) -> None:
+        """Avec grâce, le snapshot le plus récent sous le seuil est retenu
+        (ici le fetch post-match du match lui-même plutôt que l'ancien)."""
+        df = _df([
+            _row("MA", "P1", ts=1_000_000, fetched_at=500_000, tier="GOLD", mastery=5,
+                 duration_s=1800),
+            _row("MB", "P1", ts=5_000_000, fetched_at=9_000_000, tier="PLATINUM", mastery=7,
+                 duration_s=1800),
+        ])
+        # Pour MB : seuil = 5M + 1.8M + 7.2M = 14M → candidats MA(0.5M) et MB(9M)
+        # → le plus récent = MB (son propre fetch post-match)
+        out = apply_pre_match_snapshots(df, post_match_grace_ms=7_200_000).set_index("match_id")
+        assert out.loc["MB", "rank_tier"] == "PLATINUM"
+        assert out.loc["MB", "snapshot_source_match_id"] == "MB"
+        # Sans grâce, MB aurait utilisé MA (fetch 0.5M < début 5M)
+        out_strict = apply_pre_match_snapshots(df).set_index("match_id")
+        assert out_strict.loc["MB", "rank_tier"] == "GOLD"

@@ -188,6 +188,7 @@ class RegionCollector:
         checkpoint_path: Optional[Path] = None,
         progress_callback: Optional[Callable[[str, int], None]] = None,
         snapshot_refresh_days: float = 1.0,
+        max_match_age_hours: Optional[float] = None,
     ):
         self.client = client
         self.platform = platform
@@ -241,6 +242,10 @@ class RegionCollector:
         self.snapshot_refresh_ms = int(snapshot_refresh_days * 86_400_000)
         self._rank_ts_map: dict[str, int] = {}
         self._mastery_ts_map: dict[str, int] = {}
+        # Mode « récent uniquement » : ne collecter que les matchs de moins de
+        # N heures (filtre startTime côté API, fenêtre glissante recalculée à
+        # chaque batch). None = pas de filtre temporel (comportement historique).
+        self.max_match_age_hours = max_match_age_hours
 
         self.stats = {
             "ranks_fetched": 0,
@@ -630,13 +635,20 @@ class RegionCollector:
                 self.state["processed_summoner_puuids"].add(puuid)
             self.state["summoner_queue"] = queue
 
-            # 1. IDs de matchs du batch (filtre queue côté API si mono-file)
+            # 1. IDs de matchs du batch (filtre queue côté API si mono-file,
+            #    filtre temporel glissant si max_match_age_hours est défini)
             await self.cluster_budget.acquire(len(batch))
+            start_time = None
+            if self.max_match_age_hours is not None:
+                # Fenêtre glissante : recalculée à chaque batch pour ne collecter
+                # que les matchs des dernières N heures.
+                start_time = int(time.time()) - int(self.max_match_age_hours * 3600)
             ids_result = await self.client.get_match_ids_batch(
                 batch,
                 self.platform,
                 count=self.matches_per_summoner,
                 queue=self._queue_filter(),
+                start_time=start_time,
             )
             new_ids: list[str] = []
             seen_ids: set[str] = set()
@@ -724,6 +736,16 @@ async def async_main() -> None:
             "Construit l'historique de snapshots requis pour le join pré-match."
         ),
     )
+    parser.add_argument(
+        "--max-match-age-hours",
+        type=float,
+        default=None,
+        help=(
+            "Ne collecter que les matchs de moins de N heures (filtre startTime "
+            "côté API, fenêtre glissante). Ex: 24 = matchs des dernières 24 h. "
+            "Défaut: None = pas de filtre (backfill historique inclus)."
+        ),
+    )
     args = parser.parse_args()
 
     platform = Platform[args.platform]
@@ -743,6 +765,7 @@ async def async_main() -> None:
                     queue_ids={args.queue},
                     matches_per_summoner=args.matches_per_summoner,
                     snapshot_refresh_days=args.snapshot_refresh_days,
+                    max_match_age_hours=args.max_match_age_hours,
                 )
                 seeds = await collector.seed_from_ladder(
                     args.seed_tier, args.seed_division, args.seed_pages

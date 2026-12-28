@@ -473,12 +473,17 @@ class AsyncRiotAPIClient:
         platform: Optional[Platform] = None,
         count: int = 100,
         queue: Optional[int] = None,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
     ) -> dict[str, Optional[list[str]]]:
         """Récupère les IDs de matchs pour plusieurs joueurs en parallèle.
 
         Args:
             queue: Filtre de file passé côté API (ex: 420 pour ranked soloQ).
                 Évite de télécharger des matchs hors cible.
+            start_time / end_time: Fenêtre temporelle (epoch secondes) passée
+                côté API (startTime/endTime) — ex. ne collecter que les matchs
+                des dernières 24 h.
 
         Returns:
             Dict puuid -> liste d'IDs, ou None si la requête a échoué
@@ -487,7 +492,10 @@ class AsyncRiotAPIClient:
 
         async def fetch_one(puuid: str) -> tuple[str, Optional[list[str]]]:
             try:
-                ids = await self.get_match_ids_by_puuid(puuid, platform, count=count, queue=queue)
+                ids = await self.get_match_ids_by_puuid(
+                    puuid, platform, count=count, queue=queue,
+                    start_time=start_time, end_time=end_time,
+                )
                 return (puuid, ids)
             except Exception as e:
                 logger.warning(f"Erreur IDs pour {puuid[:8]}: {e}")

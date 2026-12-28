@@ -56,28 +56,37 @@ NUMERIC_SNAPSHOT_COLS = {
 def apply_pre_match_snapshots(
     contexts: pd.DataFrame,
     max_snapshot_age_ms: Optional[int] = None,
+    post_match_grace_ms: Optional[int] = None,
 ) -> pd.DataFrame:
     """Substitue les snapshots rang/mastery par le dernier fetch strictement pré-match.
 
     Pour chaque ligne (match M, joueur P) :
     - parmi toutes les lignes de P avec ``fetched_at > 0`` (fetch connu), on
       retient celle dont ``fetched_at`` est le plus grand **strictement
-      inférieur** à ``game_creation_timestamp`` de M ;
+      inférieur** au seuil temporel de M ;
+    - seuil par défaut (strict) : ``game_creation_timestamp`` (début du match) —
+      zéro leakage ;
+    - si ``post_match_grace_ms`` est défini : seuil = début + durée du match +
+      grâce → un snapshot fetché jusqu'à N ms **après la fin** du match qualifie.
+      **Trade-off documenté** : ce snapshot inclut le delta de LP de ce match
+      (~±20-30 LP, parfois un changement de division) = fuite faible du label,
+      acceptée explicitement par l'utilisateur pour maximiser la couverture.
     - si ``max_snapshot_age_ms`` est fixé, le snapshot doit en plus être assez
-      récent (``T - fetched_at <= max_snapshot_age_ms``) ;
+      récent (``seuil - fetched_at <= max_snapshot_age_ms``) ;
     - si aucun snapshot ne qualifie, les colonnes SNAPSHOT_COLS sont mises à
       None et ``has_pre_match_snapshot = 0``.
 
     Ajoute les colonnes : ``has_pre_match_snapshot`` (0/1), ``snapshot_lag_ms``
-    (T - fetched_at du snapshot utilisé), ``snapshot_source_match_id``.
+    (seuil - fetched_at du snapshot utilisé), ``snapshot_source_match_id``.
 
     Args:
         contexts: DataFrame de contextes (une ligne par joueur/match), avec les
             colonnes SNAPSHOT_COLS, ``puuid``, ``match_id``,
-            ``game_creation_timestamp`` et ``fetched_at``.
+            ``game_creation_timestamp``, ``game_duration_seconds`` et
+            ``fetched_at``.
         max_snapshot_age_ms: Âge max autorisé du snapshot au moment du match
-            (None = pas de borne — un snapshot de 2024 reste utilisable pour un
-            match de 2026 s'il n'existe pas mieux, ce qui reste anti-leakage).
+            (None = pas de borne).
+        post_match_grace_ms: Grâce après la FIN du match (None = strict pré-début).
 
     Returns:
         Copie du DataFrame avec les snapshots substitués.
@@ -107,6 +116,15 @@ def apply_pre_match_snapshots(
 
     match_ts = df["game_creation_timestamp"].to_numpy()
     match_ids = df["match_id"].to_numpy()
+    # Seuil temporel par ligne : strict = début du match ; avec grâce = fin du
+    # match (début + durée) + post_match_grace_ms.
+    if post_match_grace_ms is not None and "game_duration_seconds" in df.columns:
+        durations_ms = df["game_duration_seconds"].fillna(0).to_numpy() * 1000
+        thresholds = match_ts + durations_ms + int(post_match_grace_ms)
+    elif post_match_grace_ms is not None:
+        thresholds = match_ts + int(post_match_grace_ms)
+    else:
+        thresholds = match_ts
 
     has_pre = [0] * n
     lag_ms: list[Optional[float]] = [None] * n
@@ -127,7 +145,7 @@ def apply_pre_match_snapshots(
         if entry is None:
             continue
         ts_list, idx_list = entry
-        t = int(match_ts[i])
+        t = int(thresholds[i])
         # Dernier snapshot avec fetched_at STRICTEMENT < T
         pos = bisect_left(ts_list, t) - 1
         if pos < 0:

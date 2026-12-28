@@ -118,9 +118,12 @@ class FakeClient:
         self.ladder = ladder or []
         self.requested_match_ids: list[str] = []
         self.calls = {"ids": 0, "matches": 0, "ranks": 0, "masteries": 0, "ladder": 0}
+        self.ids_start_time: list[int | None] = []
 
-    async def get_match_ids_batch(self, puuids, platform=None, count=100, queue=None):
+    async def get_match_ids_batch(self, puuids, platform=None, count=100, queue=None,
+                                  start_time=None, end_time=None):
         self.calls["ids"] += len(puuids)
+        self.ids_start_time.append(start_time)
         return {p: self.ids_by_puuid.get(p, []) for p in puuids}
 
     async def get_matches_batch(self, match_ids, platform=None):
@@ -147,6 +150,7 @@ def make_collector(
     monkeypatch: pytest.MonkeyPatch,
     platform: Platform = Platform.NA1,
     cluster_budget: SlidingWindowBudget | None = None,
+    max_match_age_hours: float | None = None,
 ) -> tuple[RegionCollector, EnrichmentStore, ContextWriter]:
     """Collecteur câblé sur des répertoires temporaires."""
     parquet_dir = tmp_path / "parquet"
@@ -168,6 +172,7 @@ def make_collector(
         checkpoint_path=tmp_path / "checkpoint.json",
         match_batch_size=10,
         summoner_batch_size=10,
+        max_match_age_hours=max_match_age_hours,
     )
     return collector, store, writer
 
@@ -522,3 +527,49 @@ def test_kill_sans_flush_ne_perd_pas_les_contextes(tmp_path, monkeypatch):
     assert len(rows) == 10  # contextes régénérés après le kill
     cp = load_region_checkpoint(tmp_path / "checkpoint.json")
     assert cp["pending_contexts"] == {}
+
+
+def test_filtre_age_match_passe_start_time(tmp_path, monkeypatch):
+    """Avec max_match_age_hours=24, la requête d'IDs reçoit un startTime
+    glissant ≈ maintenant - 24 h (fenêtre recalculée à chaque batch)."""
+    import time
+
+    puuids = [f"p{i}" for i in range(10)]
+    match = make_match("NA1_050", puuids)
+    client = FakeClient(
+        matches={"NA1_050": match},
+        ids_by_puuid={"seed": ["NA1_050"]},
+        ranks={p: [make_rank_entry(p)] for p in puuids},
+        masteries={p: make_masteries(100 + i) for i, p in enumerate(puuids)},
+    )
+    collector, _store, writer = make_collector(
+        tmp_path, client, monkeypatch, max_match_age_hours=24
+    )
+    before = int(time.time())
+    asyncio.run(collector.run(["seed"], max_matches=1))
+    after = int(time.time())
+    writer.close()
+
+    assert client.ids_start_time, "start_time devrait être passé à get_match_ids_batch"
+    for st in client.ids_start_time:
+        assert st is not None
+        # startTime ≈ now - 24h, tolérant le temps d'exécution du test
+        assert before - 24 * 3600 - 60 <= st <= after - 24 * 3600 + 60
+
+
+def test_sans_filtre_age_start_time_none(tmp_path, monkeypatch):
+    """Sans max_match_age_hours, aucun startTime n'est passé (backfill historique)."""
+    puuids = [f"p{i}" for i in range(10)]
+    match = make_match("NA1_051", puuids)
+    client = FakeClient(
+        matches={"NA1_051": match},
+        ids_by_puuid={"seed": ["NA1_051"]},
+        ranks={p: [make_rank_entry(p)] for p in puuids},
+        masteries={p: make_masteries(100 + i) for i, p in enumerate(puuids)},
+    )
+    collector, _store, writer = make_collector(tmp_path, client, monkeypatch)
+    asyncio.run(collector.run(["seed"], max_matches=1))
+    writer.close()
+
+    assert client.ids_start_time
+    assert all(st is None for st in client.ids_start_time)

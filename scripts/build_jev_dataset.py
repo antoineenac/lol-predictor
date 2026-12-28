@@ -76,6 +76,8 @@ def build_jev_dataset(
     job=None,
     snapshot_policy: str = "pre_match",
     min_pre_match_coverage: float | None = None,
+    snapshot_grace_hours: float | None = None,
+    since_hours: float | None = None,
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin."""
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
@@ -111,6 +113,7 @@ def build_jev_dataset(
             min_rank_tier=min_rank_tier,
             progress_callback=report,
             snapshot_policy=snapshot_policy,
+            snapshot_grace_hours=snapshot_grace_hours,
         )
     else:
         logger.info(f"Pipeline sauté — réexport depuis {features_path}")
@@ -123,6 +126,19 @@ def build_jev_dataset(
     before = len(dataset)
     dataset = dataset[dataset["queue_id"] == SOLOQ_QUEUE_ID]
     logger.info(f"Filtre soloQ (420) : {len(dataset):,}/{before:,} matchs conservés")
+
+    # Filtre optionnel « dataset récent » : ne garder que les matchs des
+    # dernières N heures (ex: 168 = 7 jours) — utile avec la collecte
+    # recent-only + grâce pour construire un dataset frais et couvert.
+    if since_hours is not None:
+        import time as _time
+
+        cutoff_ms = int(_time.time() * 1000) - int(since_hours * 3_600_000)
+        before = len(dataset)
+        dataset = dataset[dataset["game_creation_timestamp"] >= cutoff_ms]
+        logger.info(
+            f"Filtre récent (>= {since_hours} h) : {len(dataset):,}/{before:,} matchs conservés"
+        )
 
     # Matchs avec contextes joueurs COMPLETS (sinon features imputées neutres).
     # Le dédoublonnage (match_id, puuid) de load_player_contexts garantit que
@@ -231,6 +247,25 @@ def main() -> None:
             "produit en snapshot_policy=pre_match."
         ),
     )
+    parser.add_argument(
+        "--snapshot-grace-hours",
+        type=float,
+        default=None,
+        help=(
+            "Grâce après la FIN du match (ex: 24) : un snapshot fetché jusqu'à N h "
+            "après la fin qualifie (inclut le delta LP du match, fuite faible "
+            "acceptée). Défaut: None = strict pré-début."
+        ),
+    )
+    parser.add_argument(
+        "--since-hours",
+        type=float,
+        default=None,
+        help=(
+            "Ne garder que les matchs des dernières N heures (ex: 168 = 7 jours) "
+            "pour un dataset recentré sur du frais."
+        ),
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
@@ -251,6 +286,8 @@ def main() -> None:
             job=job,
             snapshot_policy=args.snapshot_policy,
             min_pre_match_coverage=args.min_pre_match_coverage,
+            snapshot_grace_hours=args.snapshot_grace_hours,
+            since_hours=args.since_hours,
         )
 
 
