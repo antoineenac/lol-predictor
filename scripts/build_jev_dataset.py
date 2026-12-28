@@ -124,15 +124,30 @@ def restrict_to_match_ids_file(dataset: pd.DataFrame, ids_path: Path) -> pd.Data
     Toute différence de population est FATALE (ValueError) : une variante
     « appariée » avec des matchs en plus ou en moins n'est plus appariée, et
     un simple warning laisserait passer une dérive silencieuse (défaut relevé
-    en review JEV).
+    en review JEV). Sont fatals : IDs dupliqués dans le fichier de référence,
+    match_id dupliqués dans le dataset restreint, IDs manquants, tout écart
+    de compte.
     """
-    ids = set(Path(ids_path).read_text(encoding="utf-8").split())
+    lines = [
+        line for line in Path(ids_path).read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    ids = set(lines)
+    if len(lines) != len(ids):
+        raise ValueError(
+            f"IDs dupliqués dans le fichier de référence {Path(ids_path).name} : "
+            f"{len(lines)} lignes pour {len(ids)} IDs uniques — référence invalide"
+        )
     before = len(dataset)
     out = dataset[dataset["match_id"].isin(ids)]
     logger.info(
         f"Restriction aux match_ids de {Path(ids_path).name} : "
         f"{len(out):,}/{before:,} conservés ({len(ids):,} ids dans le fichier)"
     )
+    if out["match_id"].duplicated().any():
+        raise ValueError(
+            "match_id dupliqués dans le dataset restreint — une ligne par match "
+            "est attendue, variante NON appariée, build avorté"
+        )
     if len(out) != len(ids):
         missing = ids - set(out["match_id"])
         raise ValueError(

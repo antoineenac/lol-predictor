@@ -371,3 +371,23 @@ def test_variante_fraiche_lit_le_parquet_full(tmp_path: Path, monkeypatch) -> No
     assert "Ahri" in example["input"]
     sidecar = out.with_suffix(".match_ids.txt")
     assert sidecar.read_text(encoding="utf-8").strip() == "M1"
+
+
+def test_restrict_ids_dupliques_reference_fatal(tmp_path: Path) -> None:
+    """Review JEV : des IDs dupliqués dans le fichier de référence doivent
+    échouer (le set() dédoublonnerait silencieusement)."""
+    ids_file = tmp_path / "ref.match_ids.txt"
+    ids_file.write_text("A_1\nA_1\nB_2\n", encoding="utf-8")
+    df = pd.DataFrame({"match_id": ["A_1", "B_2"]})
+    with pytest.raises(ValueError, match="dupliqués"):
+        restrict_to_match_ids_file(df, ids_file)
+
+
+def test_restrict_match_id_dupliques_dataset_fatal(tmp_path: Path) -> None:
+    """Review JEV : des match_id dupliqués dans le dataset restreint doivent
+    échouer (une ligne par match attendue)."""
+    ids_file = tmp_path / "ref.match_ids.txt"
+    ids_file.write_text("A_1\n", encoding="utf-8")
+    df = pd.DataFrame({"match_id": ["A_1", "A_1"]})  # même match en double
+    with pytest.raises(ValueError):
+        restrict_to_match_ids_file(df, ids_file)
