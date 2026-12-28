@@ -114,6 +114,43 @@ def filter_complete_roles(dataset: pd.DataFrame) -> pd.DataFrame:
     return dataset[complete]
 
 
+def restrict_to_match_ids_file(dataset: pd.DataFrame, ids_path: Path) -> pd.DataFrame:
+    """Restreint le dataset aux match_ids listés dans un fichier (1 par ligne).
+
+    Utilisé pour construire une variante (ex. snapshots stricts) sur EXACTEMENT
+    la même population qu'un dataset figé de référence — condition d'un A/B
+    propre (mêmes matchs, seule la policy de snapshots change).
+    """
+    ids = set(Path(ids_path).read_text(encoding="utf-8").split())
+    before = len(dataset)
+    out = dataset[dataset["match_id"].isin(ids)]
+    logger.info(
+        f"Restriction aux match_ids de {Path(ids_path).name} : "
+        f"{len(out):,}/{before:,} conservés ({len(ids):,} ids dans le fichier)"
+    )
+    if len(out) != len(ids):
+        logger.warning(
+            f"Population différente du fichier de référence : {len(out)} lignes "
+            f"pour {len(ids)} ids — vérifier les filtres amont"
+        )
+    return out
+
+
+def write_match_ids_sidecar(dataset: pd.DataFrame, output_path: Path) -> Path:
+    """Écrit le mapping match_id aligné ligne-à-ligne avec le JSONL exporté.
+
+    Le JSONL ne contient ni match_id ni timestamp (schéma figé) ; ce sidecar
+    `<nom>.match_ids.txt` (1 match_id par ligne, dans le même ordre) permet aux
+    consommateurs de revérifier le mapping temporel et d'apparier des variantes.
+    """
+    sidecar = output_path.with_suffix(".match_ids.txt")
+    sidecar.write_text(
+        "\n".join(dataset["match_id"].astype(str)) + "\n", encoding="utf-8"
+    )
+    logger.info(f"Sidecar match_ids aligné : {sidecar.name} ({len(dataset):,} lignes)")
+    return sidecar
+
+
 def build_jev_dataset(
     min_rank_tier: str | None = None,
     skip_pipeline: bool = False,
@@ -124,6 +161,8 @@ def build_jev_dataset(
     snapshot_grace_hours: float | None = 24.0,
     since_hours: float | None = None,
     require_complete_roles: bool = True,
+    parquet_suffix: str = "",
+    restrict_to_match_ids: str | None = None,
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin.
 
@@ -141,6 +180,11 @@ def build_jev_dataset(
       les matchs AFK/remake à position Riot invalide dont la missingness
       prédisait le label à ~97 % (bug « nan », audit JEV 28/12). Désactivable
       via ``--allow-incomplete-roles`` pour diagnostic uniquement.
+
+    Variantes appariées (A/B) : ``parquet_suffix`` (ex: ``"_strict"``) écrit les
+    parquets du pipeline sous un nom différent (sans écraser la référence) et
+    ``restrict_to_match_ids`` (chemin d'un sidecar ``.match_ids.txt``) restreint
+    la population à exactement les matchs d'un dataset figé de référence.
     """
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
     # IMPORTANT : exporter depuis match_features_full.parquet (qui contient les
@@ -148,9 +192,11 @@ def build_jev_dataset(
     # sinon tous les prompts affichent « Inconnu » à la place des noms de
     # champions (encoder.py retombé sur le défaut). numeric_features exclut déjà
     # les colonnes *_name, le bloc structuré est donc inchangé.
-    features_path = DATA_PROCESSED / f"match_features_full{suffix}.parquet"
+    # parquet_suffix (ex: "_strict") permet de lire/écrire une variante sans
+    # écraser les parquets de référence.
+    features_path = DATA_PROCESSED / f"match_features_full{suffix}{parquet_suffix}.parquet"
     if not features_path.exists():
-        fallback = DATA_PROCESSED / f"match_dataset{suffix}.parquet"
+        fallback = DATA_PROCESSED / f"match_dataset{suffix}{parquet_suffix}.parquet"
         logger.warning(
             f"{features_path.name} absent — repli sur {fallback.name} "
             "(les prompts auront des noms de champions « Inconnu »)"
@@ -176,6 +222,7 @@ def build_jev_dataset(
             progress_callback=report,
             snapshot_policy=snapshot_policy,
             snapshot_grace_hours=snapshot_grace_hours,
+            output_suffix=parquet_suffix,
         )
     else:
         logger.info(f"Pipeline sauté — réexport depuis {features_path}")
@@ -255,6 +302,11 @@ def build_jev_dataset(
                 f"{len(dataset):,}/{before:,} matchs conservés"
             )
 
+    # Restriction optionnelle à la population d'un dataset de référence
+    # (variante appariée A/B : mêmes match_ids, seule la policy change).
+    if restrict_to_match_ids is not None:
+        dataset = restrict_to_match_ids_file(dataset, Path(restrict_to_match_ids))
+
     # 4. Tri temporel croissant (le split train/val de finetune.py prend les
     #    15 % derniers → validation sur les matchs les plus récents)
     dataset = dataset.sort_values("game_creation_timestamp").reset_index(drop=True)
@@ -263,6 +315,10 @@ def build_jev_dataset(
     if job is not None:
         job.set_progress(0.9, f"Export de {len(dataset):,} exemples JEV…")
     n = export_jev_dataset(dataset, output_path, include_structured=True)
+
+    # Sidecar match_ids aligné ligne-à-ligne (le JSONL n'a ni match_id ni
+    # timestamp) — mapping temporel vérifiable + appariement de variantes.
+    write_match_ids_sidecar(dataset, output_path)
 
     # 6. Statistiques
     blue_rate = dataset["blue_win"].mean()
@@ -365,6 +421,24 @@ def main() -> None:
             "ont des prompts « nan » et une missingness qui prédit le label à ~97 %."
         ),
     )
+    parser.add_argument(
+        "--parquet-suffix",
+        type=str,
+        default="",
+        help=(
+            "Suffixe des parquets lus/écrits par le pipeline (ex: _strict) — "
+            "permet de construire une variante sans écraser les parquets de référence."
+        ),
+    )
+    parser.add_argument(
+        "--restrict-to-match-ids",
+        type=str,
+        default=None,
+        help=(
+            "Chemin d'un sidecar .match_ids.txt (1 match_id par ligne) : restreint "
+            "la population à exactement ces matchs (variante appariée A/B)."
+        ),
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
@@ -384,6 +458,8 @@ def main() -> None:
             f"{f', depuis {args.since_hours}h' if args.since_hours else ''}"
             f"{f', couverture >= {args.min_pre_match_coverage}' if args.min_pre_match_coverage else ''})"
             + (f", rang >= {args.min_rank}" if args.min_rank else "")
+            + (f", parquet{suffix_str}" if (suffix_str := args.parquet_suffix) else "")
+            + (", population restreinte (variante appariée)" if args.restrict_to_match_ids else "")
         ),
         launched_by=args.launched_by,
     ) as job:
@@ -397,6 +473,8 @@ def main() -> None:
             snapshot_grace_hours=grace_hours,
             since_hours=args.since_hours,
             require_complete_roles=not args.allow_incomplete_roles,
+            parquet_suffix=args.parquet_suffix,
+            restrict_to_match_ids=args.restrict_to_match_ids,
         )
 
 

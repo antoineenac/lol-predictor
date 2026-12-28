@@ -22,7 +22,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from scripts.build_jev_dataset import build_jev_dataset, filter_complete_roles
+from scripts.build_jev_dataset import (
+    build_jev_dataset,
+    filter_complete_roles,
+    restrict_to_match_ids_file,
+    write_match_ids_sidecar,
+)
 from src.feature_engineering.champion_features import (
     _participant_role_key,
     load_matches,
@@ -241,3 +246,32 @@ def test_export_saute_exemples_contamines(tmp_path: Path) -> None:
     assert "blue__champion_id" not in nf
     assert "diff_rank_score_mean" in nf
     assert all(v == v for v in nf.values())  # aucun NaN
+
+
+# ---------------------------------------------------------------------------
+# 6. Variantes appariées : sidecar match_ids + restriction de population
+# ---------------------------------------------------------------------------
+
+
+def test_sidecar_match_ids_aligne(tmp_path: Path) -> None:
+    df = pd.DataFrame({"match_id": ["A_1", "B_2", "C_3"]})
+    out = tmp_path / "dataset.jsonl"
+    sidecar = write_match_ids_sidecar(df, out)
+    assert sidecar.name == "dataset.match_ids.txt"
+    assert sidecar.read_text(encoding="utf-8").splitlines() == ["A_1", "B_2", "C_3"]
+
+
+def test_restrict_to_match_ids_file(tmp_path: Path) -> None:
+    ids_file = tmp_path / "ref.match_ids.txt"
+    ids_file.write_text("A_1\nC_3\n", encoding="utf-8")
+    df = pd.DataFrame({"match_id": ["A_1", "B_2", "C_3"], "x": [1, 2, 3]})
+    out = restrict_to_match_ids_file(df, ids_file)
+    assert out["match_id"].tolist() == ["A_1", "C_3"]
+    assert out["x"].tolist() == [1, 3]
+
+
+def test_defauts_variantes_appairées() -> None:
+    sig = inspect.signature(build_jev_dataset)
+    # Pas de restriction ni de suffixe par défaut (comportement inchangé)
+    assert sig.parameters["parquet_suffix"].default == ""
+    assert sig.parameters["restrict_to_match_ids"].default is None

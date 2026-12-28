@@ -212,6 +212,7 @@ def run_pipeline(
     snapshot_policy: str = "pre_match",
     max_snapshot_age_days: float | None = None,
     snapshot_grace_hours: float | None = None,
+    output_suffix: str = "",
 ) -> pd.DataFrame:
     """Exécute le pipeline complet et sauvegarde le dataset.
 
@@ -233,6 +234,9 @@ def run_pipeline(
             un snapshot fetché jusqu'à 24 h après la fin qualifie). Trade-off
             documenté : le snapshot inclut alors le delta LP du match (~±20-30 LP)
             = fuite faible du label, acceptée explicitement. None = strict.
+        output_suffix: Suffixe ajouté aux noms des parquets de sortie (ex:
+            "_strict") pour écrire une variante sans écraser les parquets
+            existants (ex: match_features_full_strict.parquet).
     """
 
     def report(progress: float, message: str) -> None:
@@ -302,7 +306,7 @@ def run_pipeline(
 
     # Sauvegarde
     output_dir.mkdir(parents=True, exist_ok=True)
-    suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
+    suffix = (f"_{min_rank_tier.lower()}" if min_rank_tier else "") + output_suffix
     full_path = output_dir / f"match_features_full{suffix}.parquet"
     dataset.to_parquet(full_path, index=False)
 
