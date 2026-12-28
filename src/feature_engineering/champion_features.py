@@ -16,6 +16,23 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 ROLES = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]
+#: Rôles valides en minuscules (clés de colonnes `{side}_{role}_*`).
+VALID_ROLE_KEYS = frozenset(r.lower() for r in ROLES)
+
+
+def _participant_role_key(participant: dict) -> str | None:
+    """Clé de rôle normalisée d'un participant, ou None si position invalide.
+
+    Riot laisse ``teamPosition`` vide ("") et ``individualPosition`` à
+    "Invalid" pour les joueurs AFK/leaver des parties remakees (ex. match
+    de 135 s). Sans ce garde-fou, le joueur atterrissait dans des colonnes
+    junk ``{side}__champion_*`` (rôle vide) et son vrai slot restait NaN →
+    prompt JEV avec « nan » et missingness qui prédit le label à ~97 %.
+    Repli sur ``individualPosition`` si ``teamPosition`` est absent.
+    """
+    raw = participant.get("teamPosition") or participant.get("individualPosition") or ""
+    key = str(raw).strip().lower()
+    return key if key in VALID_ROLE_KEYS else None
 
 
 def load_matches(matches_dir: Path) -> pd.DataFrame:
@@ -24,9 +41,15 @@ def load_matches(matches_dir: Path) -> pd.DataFrame:
     Les fichiers illisibles (JSON partiel en cours d'écriture par une collecte
     concurrente, corruption) sont ignorés avec un warning plutôt que de faire
     échouer tout le chargement.
+
+    Les participants dont la position est invalide (``teamPosition`` vide /
+    ``individualPosition`` "Invalid" — joueurs AFK des parties remakées) sont
+    ignorés : leur slot de rôle reste NaN, ce qui permet en aval de filtrer
+    ces matchs (rôles incomplets) au lieu de polluer les prompts/features.
     """
     records = []
     skipped = 0
+    invalid_position_players = 0
     for filepath in sorted(matches_dir.glob("*.json")):
         try:
             with open(filepath, "r", encoding="utf-8") as f:
@@ -42,7 +65,10 @@ def load_matches(matches_dir: Path) -> pd.DataFrame:
             # Champions par équipe et par rôle
             for p in info["participants"]:
                 side = "blue" if p["teamId"] == 100 else "red"
-                role = p.get("teamPosition", "").lower()
+                role = _participant_role_key(p)
+                if role is None:
+                    invalid_position_players += 1
+                    continue  # slot de rôle laissé NaN → match filtré en aval
                 record[f"{side}_{role}_champion_id"] = p["championId"]
                 record[f"{side}_{role}_champion_name"] = p["championName"]
         except Exception as e:
@@ -52,6 +78,11 @@ def load_matches(matches_dir: Path) -> pd.DataFrame:
         records.append(record)
     if skipped:
         logger.warning(f"{skipped} matchs illisibles ignorés")
+    if invalid_position_players:
+        logger.warning(
+            f"{invalid_position_players} participants à position invalide ignorés "
+            "(AFK/remake) — leurs matchs auront des rôles incomplets (NaN)"
+        )
     df = pd.DataFrame(records)
     logger.info(f"Chargé {len(df)} matchs depuis {matches_dir}")
     return df

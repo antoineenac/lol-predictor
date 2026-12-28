@@ -1,0 +1,243 @@
+"""Non-régression : intégrité des rôles dans le dataset JEV (bug « nan » / missingness).
+
+Audit de la session JEV (28/12) sur le figé 2026-12-27 : 715 prompts contenaient
+un « nan » minuscule (champion d'un rôle incomplet) et SURTOUT la missingness
+prédisait le label à ~97 % — les matchs concernés sont des AFK/remakes (Riot
+laisse teamPosition vide / individualPosition "Invalid" pour le joueur AFK,
+ex. partie de 135 s) et le côté incomplet perd quasi toujours.
+
+Trois couches de protection verrouillées ici :
+1. ``load_matches`` ignore les positions Riot invalides (plus de colonnes
+   junk ``{side}__champion_*``) ;
+2. le builder filtre les matchs à rôles incomplets (défaut activé) ;
+3. l'encodeur exclut les features de missingness/junk de numeric_features et
+   saute les exemples contaminés (« nan » dans le prompt, features non finies).
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+from pathlib import Path
+
+import pandas as pd
+
+from scripts.build_jev_dataset import build_jev_dataset, filter_complete_roles
+from src.feature_engineering.champion_features import (
+    _participant_role_key,
+    load_matches,
+)
+from src.feature_engineering.encoder import (
+    export_jev_dataset,
+    is_exportable_numeric_key,
+)
+
+ROLES = ("top", "jungle", "middle", "bottom", "utility")
+ROLE_ID_COLS = [f"{s}_{r}_champion_id" for s in ("blue", "red") for r in ROLES]
+
+
+def _make_raw_match(match_id: str, invalid_player: bool = False) -> dict:
+    """Match brut factice ; si invalid_player, le bottom rouge est AFK
+    (teamPosition "" / individualPosition "Invalid", comme les remakes Riot)."""
+    participants = []
+    for team_id in (100, 200):
+        for i, role in enumerate(("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")):
+            tp, ip = role, role
+            if invalid_player and team_id == 200 and role == "BOTTOM":
+                tp, ip = "", "Invalid"
+            participants.append(
+                {
+                    "teamId": team_id,
+                    "teamPosition": tp,
+                    "individualPosition": ip,
+                    "championId": 100 + i,
+                    "championName": f"Champ{team_id}{i}",
+                    "puuid": f"puuid-{team_id}-{i}",
+                }
+            )
+    return {
+        "metadata": {"matchId": match_id},
+        "info": {
+            "gameCreation": 1700000000000,
+            "gameVersion": "14.1.1",
+            "queueId": 420,
+            "teams": [{"win": True}, {"win": False}],
+            "participants": participants,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Mapping des positions Riot
+# ---------------------------------------------------------------------------
+
+
+def test_role_key_positions_valides() -> None:
+    assert _participant_role_key({"teamPosition": "TOP"}) == "top"
+    assert _participant_role_key({"teamPosition": "Utility"}) == "utility"
+    assert _participant_role_key({"teamPosition": "MIDDLE", "individualPosition": "TOP"}) == "middle"
+
+
+def test_role_key_positions_invalides() -> None:
+    # AFK/remake : les deux champs invalides → None (slot laissé NaN)
+    assert _participant_role_key({"teamPosition": "", "individualPosition": "Invalid"}) is None
+    assert _participant_role_key({"teamPosition": ""}) is None
+    assert _participant_role_key({}) is None
+    assert _participant_role_key({"teamPosition": None, "individualPosition": None}) is None
+
+
+def test_role_key_repli_individual_position() -> None:
+    # teamPosition absent/vide mais individualPosition valide → rôle récupéré
+    assert _participant_role_key({"individualPosition": "BOTTOM"}) == "bottom"
+    assert _participant_role_key({"teamPosition": "", "individualPosition": "JUNGLE"}) == "jungle"
+
+
+# ---------------------------------------------------------------------------
+# 2. load_matches : pas de colonnes junk, slot NaN pour les AFK
+# ---------------------------------------------------------------------------
+
+
+def test_load_matches_ignore_positions_invalides(tmp_path: Path) -> None:
+    (tmp_path / "M1.json").write_text(json.dumps(_make_raw_match("M1")), encoding="utf-8")
+    (tmp_path / "M2.json").write_text(
+        json.dumps(_make_raw_match("M2", invalid_player=True)), encoding="utf-8"
+    )
+
+    df = load_matches(tmp_path)
+
+    assert len(df) == 2
+    # Plus AUCUNE colonne junk à double underscore (artefact de rôle vide)
+    assert not [c for c in df.columns if "__" in c]
+
+    row_ok = df[df["match_id"] == "M1"].iloc[0]
+    assert bool(row_ok[ROLE_ID_COLS].notna().all())
+
+    row_afk = df[df["match_id"] == "M2"].iloc[0]
+    # Le slot du joueur AFK reste NaN (→ match filtré en aval), les autres remplis
+    assert pd.isna(row_afk["red_bottom_champion_id"])
+    assert pd.isna(row_afk["red_bottom_champion_name"])
+    assert pd.notna(row_afk["red_top_champion_id"])
+    assert pd.notna(row_afk["blue_utility_champion_id"])
+
+
+# ---------------------------------------------------------------------------
+# 3. Filtre builder « rôles complets »
+# ---------------------------------------------------------------------------
+
+
+def _row(match_id: str, incomplete: bool = False) -> dict:
+    row = {"match_id": match_id, "blue_roles_filled": 5, "red_roles_filled": 5}
+    for side in ("blue", "red"):
+        for role in ROLES:
+            row[f"{side}_{role}_champion_name"] = "Ahri"
+    if incomplete:
+        row["red_roles_filled"] = 4
+        row["red_bottom_champion_name"] = None
+    return row
+
+
+def test_filter_complete_roles() -> None:
+    df = pd.DataFrame([_row("ok"), _row("afk", incomplete=True), _row("ok2")])
+    out = filter_complete_roles(df)
+    assert out["match_id"].tolist() == ["ok", "ok2"]
+
+
+def test_filter_complete_roles_repli_champion_name() -> None:
+    # Sans colonnes roles_filled (ex. parquet ancien) : repli sur *_champion_name
+    df = pd.DataFrame([_row("ok"), _row("afk", incomplete=True)]).drop(
+        columns=["blue_roles_filled", "red_roles_filled"]
+    )
+    out = filter_complete_roles(df)
+    assert out["match_id"].tolist() == ["ok"]
+
+
+def test_defaut_filtre_roles_complets_active() -> None:
+    sig = inspect.signature(build_jev_dataset)
+    assert sig.parameters["require_complete_roles"].default is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Encodeur : clés exclues de numeric_features
+# ---------------------------------------------------------------------------
+
+
+def test_is_exportable_numeric_key() -> None:
+    # Features de missingness + colonnes junk + techniques : EXCLUES
+    for key in (
+        "blue_roles_filled",
+        "red_roles_filled",
+        "blue_unique_champions",
+        "red_unique_champions",
+        "diff_roles_filled",
+        "diff_unique_champions",
+        "blue__champion_id",
+        "red__champion_id",
+        "diff__champion_id",
+        "blue_top_champion_name",
+        "match_id",
+        "blue_win",
+        "game_creation_timestamp",
+    ):
+        assert not is_exportable_numeric_key(key), key
+    # Features légitimes pré-match : CONSERVÉES
+    for key in (
+        "queue_id",
+        "blue_top_champion_id",
+        "diff_rank_score_mean",
+        "blue_pre_match_coverage",
+        "blue_unranked_count",
+        "blue_no_history_count",
+        "blue_top_matchup_winrate",
+    ):
+        assert is_exportable_numeric_key(key), key
+
+
+# ---------------------------------------------------------------------------
+# 5. Export : exemples contaminés sautés, features propres
+# ---------------------------------------------------------------------------
+
+
+def _clean_row(match_id: str) -> dict:
+    row = {
+        "match_id": match_id,
+        "blue_win": 1,
+        "game_creation_timestamp": 1700000000000,
+        "queue_id": 420,
+        "patch_version": "14.1",
+        "diff_rank_score_mean": 0.5,
+        # pièges : doivent être exclus de numeric_features
+        "blue_roles_filled": 5,
+        "diff_roles_filled": 0,
+        "blue__champion_id": 112.0,
+    }
+    for side in ("blue", "red"):
+        for role in ROLES:
+            row[f"{side}_{role}_champion_id"] = 1
+            row[f"{side}_{role}_champion_name"] = "Ahri"
+    return row
+
+
+def test_export_saute_exemples_contamines(tmp_path: Path) -> None:
+    clean = _clean_row("M1")
+    nan_prompt = _clean_row("M2")
+    nan_prompt["blue_utility_champion_name"] = float("nan")  # rôle incomplet
+    nonfinite = _clean_row("M3")
+    nonfinite["diff_rank_score_mean"] = float("nan")
+
+    out = tmp_path / "out.jsonl"
+    n = export_jev_dataset(pd.DataFrame([clean, nan_prompt, nonfinite]), out)
+
+    assert n == 1  # les 2 contaminés sont sautés
+    lines = out.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    example = json.loads(lines[0])
+    assert example["input"].find("Ahri") != -1
+    import re
+
+    assert not re.search(r"\bnan\b", example["input"], re.IGNORECASE)
+    nf = example["numeric_features"]
+    assert "blue_roles_filled" not in nf
+    assert "diff_roles_filled" not in nf
+    assert "blue__champion_id" not in nf
+    assert "diff_rank_score_mean" in nf
+    assert all(v == v for v in nf.values())  # aucun NaN

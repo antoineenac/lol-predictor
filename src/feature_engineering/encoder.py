@@ -13,12 +13,42 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+#: Mot « nan » rendu dans un prompt (valeur NaN flottante formatée en f-string,
+#: ex. champion d'un rôle incomplet) — détecté quelle que soit la casse.
+NAN_PROMPT_RE = re.compile(r"\bnan\b", re.IGNORECASE)
+
+#: Sous-chaînes de features de « missingness » exclues de numeric_features.
+#: Sur les matchs à rôles incomplets (AFK/remake, position Riot invalide),
+#: roles_filled/unique_champions valent 4 au lieu de 5 et le côté incomplet
+#: PERD dans ~97 % des cas : ces compteurs encodent le label (fuite).
+#: Après le filtre « rôles complets » du builder ils sont constants (5) —
+#: inutile de les exporter, et dangereux si le filtre est un jour désactivé.
+MISSINGNESS_FEATURE_SUBSTRINGS = ("roles_filled", "unique_champions")
+
+#: Clés jamais exportées dans numeric_features (identifiants, label, timestamp).
+NON_FEATURE_KEYS = frozenset({"match_id", "blue_win", "game_creation_timestamp"})
+
+
+def is_exportable_numeric_key(key: str) -> bool:
+    """True si la colonne peut entrer dans le bloc numeric_features du JSONL.
+
+    Exclut : colonnes ``*_name`` (texte), colonnes techniques à double
+    underscore (``blue__champion_id`` — artefact de position Riot invalide,
+    imputées à une constante qui encode la missingness), identifiants/label,
+    et compteurs de missingness (roles_filled, unique_champions et diff_*).
+    """
+    if key.endswith("_name") or "__" in key or key in NON_FEATURE_KEYS:
+        return False
+    return not any(sub in key for sub in MISSINGNESS_FEATURE_SUBSTRINGS)
 
 ROLES_FR = {
     "top": "Top",
@@ -238,8 +268,14 @@ def export_jev_dataset(
 
     Returns:
         Nombre d'exemples exportés.
+
+    Les exemples contaminés sont IGNORÉS (comptés dans un warning) plutôt
+    qu'exportés silencieusement :
+    - prompt contenant le mot « nan » (rôle incomplet → champion NaN) ;
+    - numeric_features contenant une valeur non finie (NaN/Inf).
     """
     count = 0
+    skipped_contaminated = 0
     with open(output_path, "w", encoding="utf-8") as f:
         for row in dataset.to_dict(orient="records"):
             example = format_training_example(row, include_structured=include_structured)
@@ -249,14 +285,31 @@ def export_jev_dataset(
                 numeric_features = {
                     k: v
                     for k, v in row.items()
-                    if isinstance(v, (int, float))
-                    and not k.endswith("_name")
-                    and k not in ("match_id", "blue_win", "game_creation_timestamp")
+                    if isinstance(v, (int, float)) and is_exportable_numeric_key(k)
                 }
                 example["numeric_features"] = numeric_features
+
+            # Garde-fou anti-contamination (bug « nan » des rôles incomplets,
+            # détecté par l'audit de la session JEV sur le figé 2026-12-27) :
+            # on ne doit JAMAIS exporter un prompt avec « nan » ni des
+            # features non finies — on saute l'exemple et on le compte.
+            contaminated = bool(NAN_PROMPT_RE.search(example["input"]))
+            if include_features and not contaminated:
+                contaminated = any(
+                    isinstance(v, float) and not math.isfinite(v)
+                    for v in example["numeric_features"].values()
+                )
+            if contaminated:
+                skipped_contaminated += 1
+                continue
 
             f.write(json.dumps(example, ensure_ascii=False) + "\n")
             count += 1
 
+    if skipped_contaminated:
+        logger.warning(
+            f"{skipped_contaminated} exemples contaminés (prompt « nan » ou features "
+            f"non finies) IGNORÉS — vérifier le filtre « rôles complets » en amont"
+        )
     logger.info(f"Dataset JEV exporté : {count} exemples dans {output_path}")
     return count

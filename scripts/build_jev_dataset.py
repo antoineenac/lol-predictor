@@ -6,6 +6,8 @@ Chaîne de construction :
 2. Filtre qualité :
    - ``queue_id == 420`` (ranked soloQ — cohérent avec le prompt JEV ; le stock
      historique EUW1 contient des normales 400/430/440) ;
+   - matchs à rôles COMPLETS (5/5 par équipe — exclut les AFK/remakes à
+     position Riot invalide dont la missingness prédisait le label à ~97 %) ;
    - matchs avec contextes joueurs COMPLETS (>= MIN_CONTEXTS_PER_MATCH joueurs
      enrichis — mesuré : 142 591/142 594 matchs ont 10/10, 3 partis seulement ;
      en dessous, les features seraient des imputations neutres bruitées).
@@ -67,6 +69,49 @@ SOLOQ_QUEUE_ID = 420
 #: Contextes joueurs minimum par match pour garder le match (10 = équipe complète).
 #: Mesuré sur la base : 142 591/142 594 matchs ont 10/10, 3 seulement partiels.
 MIN_CONTEXTS_PER_MATCH = 10
+#: Rôles attendus par équipe (clés de colonnes `{side}_{role}_champion_id`).
+ROLE_KEYS = ("top", "jungle", "middle", "bottom", "utility")
+
+
+def filter_complete_roles(dataset: pd.DataFrame) -> pd.DataFrame:
+    """Garde uniquement les matchs dont les 10 slots de rôle sont remplis.
+
+    Bug corrigé (audit session JEV, figé 2026-12-27) : Riot laisse
+    ``teamPosition`` vide / ``individualPosition`` "Invalid" pour les joueurs
+    AFK des parties remakées (ex. 135 s). Ces matchs avaient un slot de rôle
+    NaN → prompt JEV avec « nan », et surtout la missingness prédisait le
+    label à ~97 % (le côté incomplet perd quasi toujours). 843 matchs
+    concernés dans le parquet, 715 dans le figé v2.
+
+    Le filtre s'appuie sur ``blue/red_roles_filled`` (comptés AVANT
+    l'imputation du pipeline — fiable) ou, à défaut, sur les colonnes
+    ``*_champion_name`` (texte, non imputées). Les colonnes ``*_champion_id``
+    ne sont PAS utilisables ici : numériques, elles sont imputées par le
+    pipeline et ne sont donc plus NaN sur les matchs incomplets.
+    """
+    if "blue_roles_filled" in dataset.columns and "red_roles_filled" in dataset.columns:
+        complete = (dataset["blue_roles_filled"] == 5) & (dataset["red_roles_filled"] == 5)
+    else:
+        name_cols = [
+            f"{side}_{role}_champion_name"
+            for side in ("blue", "red")
+            for role in ROLE_KEYS
+        ]
+        name_cols = [c for c in name_cols if c in dataset.columns]
+        if not name_cols:
+            logger.warning(
+                "Ni roles_filled ni colonnes *_champion_name dans le parquet — "
+                "filtre rôles complets impossible, filtre IGNORÉ"
+            )
+            return dataset
+        complete = dataset[name_cols].notna().all(axis=1)
+    n_excluded = int((~complete).sum())
+    if n_excluded:
+        logger.warning(
+            f"Filtre rôles complets : {n_excluded} matchs à rôles incomplets exclus "
+            "(AFK/remake — missingness prédictive du label)"
+        )
+    return dataset[complete]
 
 
 def build_jev_dataset(
@@ -78,6 +123,7 @@ def build_jev_dataset(
     min_pre_match_coverage: float | None = None,
     snapshot_grace_hours: float | None = 24.0,
     since_hours: float | None = None,
+    require_complete_roles: bool = True,
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin.
 
@@ -90,7 +136,11 @@ def build_jev_dataset(
       accepté : le snapshot inclut le delta LP du match (~±20-30 LP) = fuite
       faible du label. Passer ``snapshot_grace_hours=None`` (CLI
       ``--strict-snapshots``) pour le mode strict pré-début (zéro fuite) ;
-    - contextes complets 10/10 obligatoires (``MIN_CONTEXTS_PER_MATCH``).
+    - contextes complets 10/10 obligatoires (``MIN_CONTEXTS_PER_MATCH``) ;
+    - rôles complets 5/5 par équipe (``require_complete_roles=True``) : exclut
+      les matchs AFK/remake à position Riot invalide dont la missingness
+      prédisait le label à ~97 % (bug « nan », audit JEV 28/12). Désactivable
+      via ``--allow-incomplete-roles`` pour diagnostic uniquement.
     """
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
     # IMPORTANT : exporter depuis match_features_full.parquet (qui contient les
@@ -138,6 +188,16 @@ def build_jev_dataset(
     before = len(dataset)
     dataset = dataset[dataset["queue_id"] == SOLOQ_QUEUE_ID]
     logger.info(f"Filtre soloQ (420) : {len(dataset):,}/{before:,} matchs conservés")
+
+    # Matchs à rôles COMPLETS (5/5 par équipe) — exclut les AFK/remakes dont
+    # la position Riot invalide laissait un slot NaN (prompt « nan » + fuite
+    # de missingness ~97 %). Défaut on, opt-out diagnostic uniquement.
+    if require_complete_roles:
+        before = len(dataset)
+        dataset = filter_complete_roles(dataset)
+        logger.info(
+            f"Filtre rôles complets (5/5) : {len(dataset):,}/{before:,} matchs conservés"
+        )
 
     # Filtre optionnel « dataset récent » : ne garder que les matchs des
     # dernières N heures (ex: 168 = 7 jours) — utile avec la collecte
@@ -296,6 +356,15 @@ def main() -> None:
             "pour un dataset recentré sur du frais."
         ),
     )
+    parser.add_argument(
+        "--allow-incomplete-roles",
+        action="store_true",
+        help=(
+            "Désactive le filtre « rôles complets 5/5 » (défaut : activé). "
+            "Diagnostic uniquement — les matchs à rôles incomplets (AFK/remake) "
+            "ont des prompts « nan » et une missingness qui prédit le label à ~97 %."
+        ),
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
@@ -307,7 +376,9 @@ def main() -> None:
         script="feature_engineering.build_jev_dataset",
         objective=(
             f"Construction du dataset JEV depuis les données collectées "
-            f"(filtre soloQ 420 + contextes complets 10/10, tri temporel, option B, "
+            f"(filtre soloQ 420 + contextes complets 10/10"
+            f"{'' if args.allow_incomplete_roles else ' + rôles complets 5/5'}"
+            f", tri temporel, option B, "
             f"snapshots {args.snapshot_policy}"
             f"{', strict' if args.strict_snapshots else f', grâce {grace_hours}h'}"
             f"{f', depuis {args.since_hours}h' if args.since_hours else ''}"
@@ -325,6 +396,7 @@ def main() -> None:
             min_pre_match_coverage=args.min_pre_match_coverage,
             snapshot_grace_hours=grace_hours,
             since_hours=args.since_hours,
+            require_complete_roles=not args.allow_incomplete_roles,
         )
 
 
