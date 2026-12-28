@@ -134,3 +134,59 @@ complets par défaut, sans flags opt-in :
   68 182 avec ≥1 joueur couvert. Les ~292 K matchs anciens restent « non classé »
   (fetchs trop tardifs, au-delà de la grâce) — honnête, sans leakage au-delà de
   la grâce acceptée.
+
+## ⚠️ Audit JEV du figé v2 (2026-12-28) : bug « nan » / missingness — v2 CONTAMINÉ
+
+L'audit de la session JEV a trouvé **715 prompts avec un « nan » minuscule**
+(champion d'un rôle incomplet) et surtout **la missingness prédisait le label à
+~97 %** : quand une équipe avait 4 rôles remplis au lieu de 5, elle gagnait dans
+~3 % des cas seulement. Cause racine vérifiée sur les JSON bruts : Riot laisse
+`teamPosition=""` / `individualPosition="Invalid"` pour les **joueurs AFK des
+parties remakées** (ex. `BR1_3293408661`, 135 s) — le côté avec le joueur AFK
+perd quasi toujours. 843 matchs concernés dans le parquet (734 soloQ, 715 dans
+le figé v2 après filtre contextes).
+
+Aggravants trouvés côté export : `numeric_features` contenait les 6 compteurs de
+missingness (`blue/red_roles_filled`, `blue/red_unique_champions`, `diff_*`) —
+`diff_roles_filled: -1` encodait directement la fuite — plus 3 colonnes junk
+(`blue__champion_id`, `red__champion_id`, `diff__champion_id`, artefacts de rôle
+vide imputés à une constante). Piège : les colonnes `*_champion_id` sont
+**imputées** par le pipeline (non-NaN même sur matchs incomplets) — tout filtre
+doit utiliser `roles_filled` (compté pré-imputation) ou `*_champion_name`.
+
+**Le figé v2 `jev_dataset_propre_20261227.jsonl` ne doit plus être utilisé.**
+
+## Fix « intégrité des rôles » (2026-12-28, commit `9a4e54f`, 480 tests verts)
+
+Trois couches de protection :
+1. `load_matches` (champion_features.py) : `_participant_role_key()` ignore les
+   positions Riot invalides (repli sur `individualPosition`) — plus de colonnes
+   junk `{side}__champion_*` ;
+2. builder : `filter_complete_roles()` **activé par défaut** (opt-out
+   `--allow-incomplete-roles` diagnostic) — exige 5/5 rôles remplis par équipe,
+   basé sur `blue/red_roles_filled == 5` (repli `*_champion_name` non imputées) ;
+3. encodeur : `is_exportable_numeric_key()` exclut les features de missingness,
+   les colonnes `__` et `*_name` de `numeric_features` ; l'export **saute les
+   exemples contaminés** (prompt contenant `\bnan\b` ou features non finies) avec
+   un warning compté au lieu de les exporter silencieusement.
+
+Tests de non-régression : `tests/test_dataset_roles_integrity.py` (10 tests).
+Script de validation renforcé : `Temp/validate_jev_dataset.py` (check `\bnan\b`
+casse ignorée, clés junk/missingness, valeurs non finies, compte de features
+constant, tri temporel).
+
+## Dataset figé v3 « rôles intègres » (2026-12-28) — référence actuelle
+
+- **Fichier** : `data/processed/jev_dataset_propre_20261228.jsonl` — 4,09 Go,
+  sha256 `19216dfb43f2d2d6aae255a0d5c6e8158ad1c7ee07975ea91ec89143126ec003`.
+- **348 988 exemples** (360 788 soloQ → 360 054 rôles complets, −734 AFK/remakes
+  → 348 988 contextes 10/10), balance **49,09 % blue**, période 2025-01-16 →
+  2026-12-28 18:05, tri temporel validé (747 patches échantillonnés, 0 décroissance).
+- **290 numeric_features** (299 − 6 missingness − 3 junk), constante sur toutes
+  les lignes. Validation complète : **0 prompt « nan », 0 « Inconnu », 0 clé junk,
+  0 clé missingness, 0 valeur non finie, 0 incohérence output/winner** — et
+  0 exemple sauté par le garde-fou d'export (le filtre amont a tout attrapé).
+- Construit avec `--skip-pipeline` depuis `match_features_full.parquet` (défauts
+  pre_match + grâce 24 h + 10/10 contexte + rôles complets).
+- Communiqué à la session JEV (`8d7ea88f`) comme nouvelle référence ; les loaders
+  attendant l'ancien SHA/299 features doivent être reconfigurés (versionnés).
