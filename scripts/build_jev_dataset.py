@@ -76,10 +76,22 @@ def build_jev_dataset(
     job=None,
     snapshot_policy: str = "pre_match",
     min_pre_match_coverage: float | None = None,
-    snapshot_grace_hours: float | None = None,
+    snapshot_grace_hours: float | None = 24.0,
     since_hours: float | None = None,
 ) -> Path:
-    """Construit le JSONL JEV et retourne son chemin."""
+    """Construit le JSONL JEV et retourne son chemin.
+
+    Défauts « propre + complet » (décision utilisateur 27/12) :
+    - ``snapshot_policy="pre_match"`` : rang/mastery = dernier snapshot fetché
+      avant le seuil temporel du match, sinon None (« non classé ») — jamais
+      d'anachronisme au-delà de la grâce ;
+    - ``snapshot_grace_hours=24.0`` : un snapshot fetché jusqu'à 24 h après la
+      FIN du match qualifie (aligné sur la collecte recent-only 24 h). Trade-off
+      accepté : le snapshot inclut le delta LP du match (~±20-30 LP) = fuite
+      faible du label. Passer ``snapshot_grace_hours=None`` (CLI
+      ``--strict-snapshots``) pour le mode strict pré-début (zéro fuite) ;
+    - contextes complets 10/10 obligatoires (``MIN_CONTEXTS_PER_MATCH``).
+    """
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
     # IMPORTANT : exporter depuis match_features_full.parquet (qui contient les
     # colonnes *_champion_name) et NON match_dataset.parquet (qui les exclut) —
@@ -215,6 +227,14 @@ def build_jev_dataset(
 
 
 def main() -> None:
+    # Console Windows cp1252 : force UTF-8 pour que --help et les logs accentués
+    # ne plantent pas (sinon UnicodeEncodeError sur les caractères comme « → »).
+    import sys as _sys
+
+    if hasattr(_sys.stdout, "reconfigure"):
+        _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--min-rank", type=str, default=None, help="Filtre tier min (ex: MASTER)")
     parser.add_argument(
@@ -250,11 +270,21 @@ def main() -> None:
     parser.add_argument(
         "--snapshot-grace-hours",
         type=float,
-        default=None,
+        default=24.0,
         help=(
-            "Grâce après la FIN du match (ex: 24) : un snapshot fetché jusqu'à N h "
-            "après la fin qualifie (inclut le delta LP du match, fuite faible "
-            "acceptée). Défaut: None = strict pré-début."
+            "Grâce après la FIN du match (défaut 24 h, aligné sur la collecte "
+            "recent-only) : un snapshot fetché jusqu'à N h après la fin qualifie. "
+            "Inclut le delta LP du match (~±20-30 LP, fuite faible acceptée). "
+            "Utiliser --strict-snapshots pour le mode strict pré-début (zéro fuite)."
+        ),
+    )
+    parser.add_argument(
+        "--strict-snapshots",
+        action="store_true",
+        help=(
+            "Mode strict : snapshots fetchés strictement AVANT le début du match "
+            "uniquement (zéro fuite LP), en ignorant --snapshot-grace-hours. "
+            "Les 1res apparitions de joueurs seront « non classé »."
         ),
     )
     parser.add_argument(
@@ -269,12 +299,19 @@ def main() -> None:
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
+    # Défaut « propre + complet » : pre_match + grâce 24 h. --strict-snapshots
+    # repasse en mode strict pré-début (zéro fuite LP).
+    grace_hours = None if args.strict_snapshots else args.snapshot_grace_hours
+
     with track_job(
         script="feature_engineering.build_jev_dataset",
         objective=(
             f"Construction du dataset JEV depuis les données collectées "
-            f"(filtre soloQ 420 + contextes réels, tri temporel, option B, "
-            f"snapshots {args.snapshot_policy})"
+            f"(filtre soloQ 420 + contextes complets 10/10, tri temporel, option B, "
+            f"snapshots {args.snapshot_policy}"
+            f"{', strict' if args.strict_snapshots else f', grâce {grace_hours}h'}"
+            f"{f', depuis {args.since_hours}h' if args.since_hours else ''}"
+            f"{f', couverture >= {args.min_pre_match_coverage}' if args.min_pre_match_coverage else ''})"
             + (f", rang >= {args.min_rank}" if args.min_rank else "")
         ),
         launched_by=args.launched_by,
@@ -286,7 +323,7 @@ def main() -> None:
             job=job,
             snapshot_policy=args.snapshot_policy,
             min_pre_match_coverage=args.min_pre_match_coverage,
-            snapshot_grace_hours=args.snapshot_grace_hours,
+            snapshot_grace_hours=grace_hours,
             since_hours=args.since_hours,
         )
 

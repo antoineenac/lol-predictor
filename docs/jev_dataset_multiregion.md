@@ -105,3 +105,15 @@ pourront jamais avoir de snapshot pré-match.
   (`--min-pre-match-coverage`) quand la couverture aura monté.
 - L'ancien `jev_dataset.jsonl` (12:38, bug « Inconnu » + snapshots anachroniques)
   est **supersédé** et laissé tel quel (décision utilisateur).
+
+## Défauts du constructeur « propre + complet » (2026-12-27, commit à venir)
+
+Décision utilisateur : **tous** les datasets construits désormais sont propres et
+complets par défaut, sans flags opt-in :
+- `snapshot_policy="pre_match"` + **`snapshot_grace_hours=24.0` par défaut**
+  (aligné sur la collecte `--max-match-age-hours 24`) : un snapshot fetché
+  jusqu'à 24 h après la fin du match qualifie — fuite LP ~±20-30 acceptée
+  explicitement. `--strict-snapshots` repasse en strict pré-début (zéro fuite).
+- Contextes complets **10/10 obligatoires** (`MIN_CONTEXTS_PER_MATCH=10`).
+- Filtres opt-in conservés : `--min-pre-match-coverage`, `--since-hours`.
+- Test de non-régression : `tests/test_build_jev_dataset_defaults.py`.
