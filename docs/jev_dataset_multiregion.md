@@ -117,3 +117,20 @@ complets par défaut, sans flags opt-in :
 - Contextes complets **10/10 obligatoires** (`MIN_CONTEXTS_PER_MATCH=10`).
 - Filtres opt-in conservés : `--min-pre-match-coverage`, `--since-hours`.
 - Test de non-régression : `tests/test_build_jev_dataset_defaults.py`.
+
+## Dataset figé « propre + complet » v2 (2026-12-27, build avec grâce 24 h)
+
+- **Fichier** : `data/processed/jev_dataset_propre_20261227.jsonl` — 4,18 Go,
+  sha256 `8c3fad6c370fe723700fafadde7b19c94b544a9368c84b473b234eab0857aace`.
+- **349 703 exemples** (382 454 bruts → 360 788 soloQ → 349 703 contextes
+  complets), balance **49,1 % blue**, période 2025-01-16 → 2026-12-28 18:05,
+  tri temporel validé (706 sauts d'1 marche de patch = rollout, bénin).
+- Construit avec les défauts baked-in : pre_match + **grâce 24 h** + 10/10.
+- Validation auto : 0 « Inconnu », 0 NaN/Infinity, output/winner 100 % cohérents,
+  299 numeric_features, vrais noms de champions.
+- **Couverture grâce 24 h** (vs build strict du 23/12) : 17,8 % des lignes avec
+  snapshot sous le seuil (vs 4,3 %) ; **71 647 prompts (20,49 %) avec ≥1 rang
+  réel** (vs 5,24 %) ; **44 743 matchs 10/10 couverts** (vs 1 709) ; 53 459 ≥ 8/10 ;
+  68 182 avec ≥1 joueur couvert. Les ~292 K matchs anciens restent « non classé »
+  (fetchs trop tardifs, au-delà de la grâce) — honnête, sans leakage au-delà de
+  la grâce acceptée.

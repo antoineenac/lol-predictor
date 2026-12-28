@@ -170,9 +170,14 @@ def apply_pre_match_snapshots(
     df["snapshot_source_match_id"] = source_match
 
     rate = sum(has_pre) / n
+    mode = (
+        f"grâce post-match {post_match_grace_ms / 3_600_000:.0f} h"
+        if post_match_grace_ms is not None
+        else "strict pré-début"
+    )
     logger.info(
-        f"Snapshots pré-match : {rate:.1%} des lignes ont un snapshot fetché "
-        f"strictement avant leur match ({sum(has_pre):,}/{n:,})"
+        f"Snapshots pré-match ({mode}) : {rate:.1%} des lignes ont un snapshot "
+        f"fetché avant leur seuil temporel ({sum(has_pre):,}/{n:,})"
     )
     return df
 
