@@ -219,3 +219,56 @@ commit `ea9d3b4` + fixes `f9c602d`/`472f70c`/`4b4f31b`) :
   développement**, variante stricte = **validation confirmatoire** (A/B à
   population identique). La session JEV revérifie indépendamment les artefacts
   avant toute utilisation.
+
+## A/B contrôlé figé (2026-12-29) — grâce 24 h vs strict, isolation PROUVÉE
+
+Reconstruction demandée par la session JEV après invalidation du couple
+v3/strict (inputs différents entre builds). Séquence exécutée :
+T0 (manifeste SHA-256 de 414 769 fichiers / 51,8 Go) → `attrib +R` →
+`--check` → `--verify` pré-build-1 → build 1 grâce 24 h → fingerprint code
++ `--verify` pré-build-2 → build 2 strict → `verify_ab_isolation.py`.
+
+**Preuves d'identité** : universe_sha256 T0 = pré-build-1 = pré-build-2 =
+`27994d80e3712072a1a3d8138b342a368fe12f44a41bad5c063c19b73f061cee`
+(0 mismatch aux deux re-hash complets) ; code_fingerprint = T0 =
+`68dd1f4f…0b753` aux deux builds ; aucun CODE_FILE modifié entre les builds.
+
+**Artefacts** (population cible = les 348 988 IDs du v3, split 296 640/52 348 préservé) :
+- `data/processed/jev_dataset_ab_grace24h_20261229.jsonl` — sha256
+  `25bfb17ccba55869396d31d7de0a7f04043864f33045d2a4d24c62fac1cfe745`
+- `data/processed/jev_dataset_ab_strict_20261229.jsonl` — sha256
+  `f08351c3fe5001a7a4af20d2cc7cdd50f9aae45c2fe777fd92047f6f3fdbde27`
+- Parquets `match_features_full_ab_grace24h.parquet` /
+  `match_features_full_ab_strict.parquet` (404 603 × 310 colonnes, sans junk)
+- Sidecars `.match_ids.txt` des deux builds **byte-identiques entre eux et au
+  sidecar v3** (`b77b924e…db741`, `cmp` passé).
+
+**Isolation (verify_ab_isolation.py, exit 0)** : population identique
+(348 988 vs 348 988 vs cible), **0 différence sur toutes les colonnes hors
+snapshots** (identifiants, timestamps, labels, hist_*, Elo, champions,
+matchups, KDA/CS…) ; seules 63 colonnes snapshot-dérivées diffèrent
+(rank_score, mastery_level, mastery_points_log, pre_match_coverage,
+unranked_count + diff_*), comme attendu. Logs des 2 builds : 0 « illisible
+ignoré », 0 Traceback, 0 403.
+
+**Validation contamination** (2 JSONL, scan complet) : ✅ CONFORME partout —
+348 988 lignes, 290 features constantes, 49,09 % blue, 0 « nan », 0 « Inconnu »,
+0 clé junk/missingness, 0 valeur non finie, 0 incohérence output/winner,
+tri temporel OK (747 patches, 0 décroissance).
+
+**Couverture rang réel (prompt avec ≥1 « LP »)** — le cœur du A/B :
+| | grâce 24 h | strict |
+|---|---:|---:|
+| Train (296 640) | 19 172 (6,46 %) | 2 918 (0,98 %) |
+| Val (52 348) | 52 344 (99,99 %) | 52 184 (99,69 %) |
+
+La grâce 24 h multiplie par ~6,6 la couverture rang du train (6,46 % vs 0,98 %)
+pour le prix de la fuite LP ~±20-30 acceptée. Le décalage train/val de
+couverture reste extrême dans les deux variantes (hérité de l'historique de
+collecte) → métriques par sous-groupe de couverture obligatoires (session JEV).
+
+Outils ajoutés : `scripts/freeze_manifest.py` (hashage incrémental + reprise,
+modes --check/--verify/--header-only), `scripts/verify_frozen_copy.py`
+(heuristique tailles), `scripts/verify_ab_isolation.py` (preuve d'isolation),
+`scripts/reconstruct_v3_sidecar.py` ; correctif `track_job` (SystemExit +
+finish idempotent). Suite de tests : 514 passed.
