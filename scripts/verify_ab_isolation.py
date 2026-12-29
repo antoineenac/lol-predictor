@@ -136,6 +136,7 @@ def main() -> int:
     grace_path, strict_path = Path(sys.argv[1]), Path(sys.argv[2])
     sidecar_grace, sidecar_strict, sidecar_target = map(Path, sys.argv[3:6])
 
+    ok = False
     with track_job(
         script="data.verify_ab_isolation",
         objective="Preuve d'isolation A/B grâce 24 h vs strict sur inputs figés",
@@ -169,8 +170,14 @@ def main() -> int:
             print(f"   {col}: {n}")
         print(f"{'✅' if sc_ok else '❌'} {sc_msg}")
         print(f"\nVERDICT : {'✅ ISOLATION PROUVÉE' if ok else '❌ ÉCHEC — ne pas utiliser pour l’A/B'}")
-        job.set_progress(1.0, "Terminé" if ok else "ÉCHEC")
-        return 0 if ok else 1
+        # Finalisation EXPLICITE en cas d'échec (le « else: done » du context
+        # manager ne voit pas le code de retour — revue JEV 29/12) ; le
+        # sys.exit/return se fait HORS du with.
+        if not ok:
+            job.finish("failed", message="Isolation échouée — voir rapport ci-dessus")
+        else:
+            job.set_progress(1.0, "Isolation prouvée")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

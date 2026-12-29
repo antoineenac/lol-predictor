@@ -242,7 +242,9 @@ def verify_universe(root: Path) -> tuple[bool, dict]:
 # ---------------------------------------------------------------------------
 
 
-def _run(root: Path, job) -> None:
+def _run(root: Path, job) -> bool:
+    """Hashage incrémental + header. Retourne True si le manifeste est
+    cohérent (le sys.exit se fait dans main(), HORS du with — revue JEV)."""
     out_jsonl = root / "MANIFEST_files.jsonl"
 
     # Reprise sur incident : recharge tolérante + dédupliquée, réécriture
@@ -307,8 +309,9 @@ def _run(root: Path, job) -> None:
     if not header["consistency_ok"]:
         print("❌ INCOHÉRENCE DÉTECTÉE — ne pas utiliser ce manifeste pour l'acceptation", flush=True)
         job.set_progress(1.0, "Incohérence manifeste")
-        sys.exit(1)
+        return False
     job.set_progress(1.0, "Manifeste terminé")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -316,21 +319,34 @@ def _run(root: Path, job) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
+def main() -> int:
+    """Point d'entrée. Pattern revue JEV 29/12 : le code de sortie est calculé
+    DANS le with, finalisé explicitement en cas d'échec (job.finish("failed"),
+    idempotent), et le return se fait HORS du with — le context manager ne
+    voit pas les valeurs de retour."""
     root = Path(sys.argv[1])
     assert root.is_dir(), f"{root} introuvable"
 
     if "--check" in sys.argv:
-        entries, malformed, dupes = load_manifest_entries(root / "MANIFEST_files.jsonl")
-        ok, msg = verify_manifest_consistency(root, entries)
-        print(f"Entrées : {len(entries):,} (malformées: {malformed}, doublons: {dupes})")
-        print(msg)
-        print("Rappel : contrôle STRUCTUREL uniquement — la preuve de contenu est --verify.")
-        good = ok and not malformed and not dupes
-        print(f"VERDICT : {'✅ MANIFESTE COHÉRENT (structurel)' if good else '❌ MANIFESTE À NETTOYER'}")
-        sys.exit(0 if good else 1)
+        good = False
+        with track_job(
+            script="data.freeze_manifest_check",
+            objective=f"Contrôle structurel du manifeste {root.name}",
+            launched_by="agent:performance",
+        ) as job:
+            entries, malformed, dupes = load_manifest_entries(root / "MANIFEST_files.jsonl")
+            ok, msg = verify_manifest_consistency(root, entries)
+            print(f"Entrées : {len(entries):,} (malformées: {malformed}, doublons: {dupes})")
+            print(msg)
+            print("Rappel : contrôle STRUCTUREL uniquement — la preuve de contenu est --verify.")
+            good = ok and not malformed and not dupes
+            print(f"VERDICT : {'✅ MANIFESTE COHÉRENT (structurel)' if good else '❌ MANIFESTE À NETTOYER'}")
+            if not good:
+                job.finish("failed", message="Manifeste à nettoyer")
+        return 0 if good else 1
 
     if "--verify" in sys.argv:
+        ok = False
         with track_job(
             script="data.freeze_manifest_verify",
             objective=f"Preuve de contenu de l'univers figé {root.name} (re-hash complet)",
@@ -348,12 +364,16 @@ def main() -> None:
             print(
                 f"\nVERDICT : {'✅ PREUVE DE CONTENU — inputs identiques au manifeste' if ok else '❌ CONTENU DIFFÈRE — ne pas lancer de build'}"
             )
-            job.set_progress(1.0, "Preuve de contenu OK" if ok else "ÉCHEC preuve de contenu")
-            sys.exit(0 if ok else 1)
+            if not ok:
+                job.finish("failed", message="ÉCHEC preuve de contenu")
+            else:
+                job.set_progress(1.0, "Preuve de contenu OK")
+        return 0 if ok else 1
 
     if "--header-only" in sys.argv:
         # Régénère le header depuis le JSONL existant SANS re-hasher
         # (récupération après un crash dans la section header).
+        ok = False
         with track_job(
             script="data.freeze_manifest_header",
             objective=f"Régénération du header du manifeste {root.name} depuis le JSONL",
@@ -375,16 +395,23 @@ def main() -> None:
             print(json.dumps(header, indent=2, ensure_ascii=False), flush=True)
             ok = header["consistency_ok"] and not malformed and not dupes
             print(f"\nVERDICT : {'✅ HEADER RÉGÉNÉRÉ ET COHÉRENT' if ok else '❌ HEADER INCOHÉRENT'}")
-            job.set_progress(1.0, "Header régénéré" if ok else "Header incohérent")
-            sys.exit(0 if ok else 1)
+            if not ok:
+                job.finish("failed", message="Header incohérent")
+            else:
+                job.set_progress(1.0, "Header régénéré")
+        return 0 if ok else 1
 
+    ok = True
     with track_job(
         script="data.freeze_manifest",
         objective=f"Manifeste SHA-256 de l'univers figé {root.name}",
         launched_by="agent:performance",
     ) as job:
-        _run(root, job)
+        ok = _run(root, job)
+        if not ok:
+            job.finish("failed", message="Incohérence manifeste détectée")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

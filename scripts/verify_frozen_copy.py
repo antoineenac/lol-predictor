@@ -70,6 +70,7 @@ def compare_sizes(frozen_root: Path, live_root: Path) -> dict:
 
 def main() -> int:
     frozen_root, live_root = Path(sys.argv[1]), Path(sys.argv[2])
+    ok = False
     with track_job(
         script="data.verify_frozen_copy",
         objective=f"Intégrité (heuristique tailles) de la copie figée {frozen_root.name} vs live",
@@ -77,6 +78,7 @@ def main() -> int:
     ) as job:
         job.set_progress(0.2, "Comparaison des tailles frozen vs live…")
         report = compare_sizes(frozen_root, live_root)
+        ok = report["ok"]
 
         print(f"Fichiers figés vérifiés : {report['total_frozen']:,}")
         print(f"Fichiers uniquement dans le live (ajouts post-copie, normal) : {report['only_in_live']:,}")
@@ -91,8 +93,12 @@ def main() -> int:
         print("Rappel : ce contrôle est une heuristique — l'acceptation repose sur la")
         print("lisibilité lors des builds (0 'illisible ignoré'), la cohérence du")
         print("manifeste (--check) et la restriction cible exacte.")
-        job.set_progress(1.0, "Terminé" if report["ok"] else "Anomalies détectées")
-        return 0 if report["ok"] else 1
+        # Finalisation explicite en échec + return HORS du with (revue JEV 29/12)
+        if not ok:
+            job.finish("failed", message="Anomalies de taille détectées")
+        else:
+            job.set_progress(1.0, "Terminé")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

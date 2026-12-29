@@ -174,6 +174,12 @@ class JobHandle:
         Args:
             status: Statut final ("done" ou "failed").
             message: Message de fin optionnel (ex. traceback court).
+
+        Idempotent (revue JEV 29/12) : un job déjà finalisé (done|failed)
+        n'est PAS écrasé par un finish ultérieur — le premier statut final
+        gagne. Permet une finalisation explicite dans le ``with`` (ex. échec
+        métier détecté) sans que le ``else: finish("done")`` du context
+        manager ne l'écrase.
         """
         if status not in ("done", "failed"):
             raise ValueError(f"Statut final invalide : {status}")
@@ -181,6 +187,8 @@ class JobHandle:
         if self._thread is not None:
             self._thread.join(timeout=2)
         with self._lock:
+            if self.data["status"] in ("done", "failed"):
+                return  # déjà finalisé : le premier statut final gagne
             self.data["status"] = status
             self.data["progress"] = 1.0 if status == "done" else self.data["progress"]
             if message:
@@ -220,10 +228,26 @@ def track_job(
     except KeyboardInterrupt:
         job.finish("failed", message="Interrompu par l'utilisateur (KeyboardInterrupt)")
         raise
+    except SystemExit as exc:
+        # SystemExit hérite de BaseException (PAS d'Exception) : sans ce bloc,
+        # un sys.exit() dans le with laisse le job « running » pour toujours
+        # (défaut reproduit par la revue JEV 29/12). Code 0/None → done,
+        # code non nul → failed. L'exception est re-levée (code de sortie
+        # du process préservé).
+        code = exc.code
+        if code is None or code == 0:
+            job.finish("done", message=f"Terminé par SystemExit({code!r})")
+        else:
+            job.finish("failed", message=f"Échec par SystemExit({code!r})")
+        raise
     except Exception as exc:
         job.finish("failed", message=f"{type(exc).__name__}: {exc}")
         raise
     else:
+        # Limite documentée : le context manager ne voit PAS la valeur de
+        # retour du with. Les appelants doivent finaliser explicitement
+        # (job.finish("failed", ...)) en cas d'échec métier détecté sans
+        # exception, et sortir du with avant de faire leur sys.exit/return.
         job.finish("done")
 
 

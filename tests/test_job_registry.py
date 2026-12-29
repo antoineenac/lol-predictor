@@ -206,3 +206,105 @@ def test_set_progress_concurrent_threads(tmp_path: Path) -> None:
     assert errors == []
     data = json.loads((tmp_path / f"{job.job_id}.json").read_text(encoding="utf-8"))
     assert data["status"] == "done"
+
+
+# ---------------------------------------------------------------------------
+# Revue JEV 29/12 : gestion des sorties dans track_job
+# ---------------------------------------------------------------------------
+
+
+def _read_job(path: Path) -> dict:
+    import json
+
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_systemexit_zero_marque_done(tmp_path: Path) -> None:
+    """sys.exit(0) dans le with → job done (avant : restait « running »)."""
+    import pytest
+
+    from src.utils.job_registry import track_job
+
+    with pytest.raises(SystemExit) as exc_info:
+        with track_job("test.systemexit0", "test", registry_dir=tmp_path) as job:
+            job.set_progress(1.0, "ok")
+            raise SystemExit(0)
+    assert exc_info.value.code == 0
+    jobs = list(tmp_path.glob("*.json"))
+    assert len(jobs) == 1
+    data = _read_job(jobs[0])
+    assert data["status"] == "done"
+
+
+def test_systemexit_non_nul_marque_failed(tmp_path: Path) -> None:
+    """sys.exit(1) dans le with → job failed (et l'exception propage)."""
+    import pytest
+
+    from src.utils.job_registry import track_job
+
+    with pytest.raises(SystemExit) as exc_info:
+        with track_job("test.systemexit1", "test", registry_dir=tmp_path):
+            raise SystemExit(1)
+    assert exc_info.value.code == 1
+    data = _read_job(list(tmp_path.glob("*.json"))[0])
+    assert data["status"] == "failed"
+    assert "SystemExit" in data["message"]
+
+
+def test_systemexit_none_marque_done(tmp_path: Path) -> None:
+    """sys.exit() sans code (None) → done."""
+    import pytest
+
+    from src.utils.job_registry import track_job
+
+    with pytest.raises(SystemExit):
+        with track_job("test.systemexitnone", "test", registry_dir=tmp_path):
+            raise SystemExit()
+    data = _read_job(list(tmp_path.glob("*.json"))[0])
+    assert data["status"] == "done"
+
+
+def test_finish_idempotent_premier_statut_gagne(tmp_path: Path) -> None:
+    """finish("failed") explicite dans le with puis sortie normale : le
+    « else: done » du context manager ne doit PAS écraser le failed."""
+    from src.utils.job_registry import track_job
+
+    with track_job("test.idempotent", "test", registry_dir=tmp_path) as job:
+        job.finish("failed", message="échec métier explicite")
+    data = _read_job(list(tmp_path.glob("*.json"))[0])
+    assert data["status"] == "failed"
+    assert data["message"] == "échec métier explicite"
+
+
+def test_pattern_recommande_exit_hors_with(tmp_path: Path) -> None:
+    """Pattern recommandé : code calculé dans le with, finish("failed")
+    explicite si échec, return HORS du with → registre failed + code 1."""
+    from src.utils.job_registry import track_job
+
+    def main() -> int:
+        ok = False
+        with track_job("test.pattern", "test", registry_dir=tmp_path) as job:
+            ok = False  # échec métier simulé
+            if not ok:
+                job.finish("failed", message="échec métier")
+        return 0 if ok else 1
+
+    assert main() == 1
+    data = _read_job(list(tmp_path.glob("*.json"))[0])
+    assert data["status"] == "failed"
+
+
+def test_pattern_recommande_succes(tmp_path: Path) -> None:
+    """Même pattern en succès → done + code 0."""
+    from src.utils.job_registry import track_job
+
+    def main() -> int:
+        ok = False
+        with track_job("test.pattern.ok", "test", registry_dir=tmp_path) as job:
+            ok = True
+            job.set_progress(1.0, "ok")
+        return 0 if ok else 1
+
+    assert main() == 0
+    data = _read_job(list(tmp_path.glob("*.json"))[0])
+    assert data["status"] == "done"
