@@ -1,0 +1,225 @@
+{
+  "manifest_version": 1,
+  "dataset_id": "jev_24h_20261229",
+  "created_at_utc": "2026-12-29T21:40:22.784472+00:00",
+  "created_by": "agent:performance (session Collecte)",
+  "status": "rapport Collecte à contre-vérifier — PAS un feu vert d'entraînement",
+  "builder": {
+    "script": "scripts/build_dataset_24h.py",
+    "commit": "48a49030a86f0be3dfb1bf94db7f1ac0c18e49ee",
+    "code_fingerprint_sha256": "b72fc86babf2cf9be853e9429b3bd7cecd7ebe1cd84b65fd79ef11d033304688",
+    "git_head_at_stats": "48a49030a86f0be3dfb1bf94db7f1ac0c18e49ee"
+  },
+  "population_definition": {
+    "era": "fichier JSON collecté (mtime) >= 2026-12-27 (passage en collecte recent-only)",
+    "freshness": "âge à la collecte (mtime - gameCreation) <= 26 h (filtre API 24 h + marge de traitement)",
+    "quality_filters": [
+      "queue_id == 420 (soloQ)",
+      "rôles complets 5/5 par équipe",
+      "contextes joueurs complets >= 10"
+    ],
+    "accumulative": true,
+    "rebuild": "relancer scripts/build_dataset_24h.py — pipeline complet (~1,5 h) + scan candidats incrémental (cache) + sidecar régénéré",
+    "candidates_at_build": 53282,
+    "backfill_excluded": "fenêtre 28/12 18-19 h (relaunch sans flag 24h, âges jusqu'à 302 j) exclue par le critère de fraîcheur"
+  },
+  "row_count": 51969,
+  "period_utc": [
+    "2026-12-27T15:34:54.058000Z",
+    "2026-12-29T19:44:30.539000Z"
+  ],
+  "artifacts": {
+    "jsonl": {
+      "path": "data/processed/jev_dataset_24h_20261229.jsonl",
+      "sha256": "456d0d35b648d3f565aa3689f6ba2774b119b901cd57eaf7d5f0a6fdfb45fbac"
+    },
+    "sidecar": {
+      "path": "data/processed/jev_dataset_24h_20261229.match_ids.txt",
+      "sha256": "485b4727ec798c061d76e0b66c07f8044614d2a4a85bf7a805869a7a33f490be"
+    },
+    "restrict_sidecar": {
+      "path": "data/processed/jev_dataset_24h_20261229.restrict.match_ids.txt",
+      "sha256": "485b4727ec798c061d76e0b66c07f8044614d2a4a85bf7a805869a7a33f490be"
+    },
+    "parquet_features": {
+      "path": "data/processed/match_features_full_24h.parquet",
+      "sha256": "a2c24a2246e64a8b041558a8b39c7e1ae0d1ae5fac34cae15d54a6b661ffb60a",
+      "rows": 432703,
+      "columns": 310
+    },
+    "parquet_dataset": {
+      "path": "data/processed/match_dataset_24h.parquet",
+      "sha256": "f4a21c2d0e6d65f381707b9071915d8464668be9a56aa533332ef3b91f9ef44a"
+    },
+    "build_log": {
+      "path": "data/processed/build_24h_20261229.log",
+      "sha256": "740e5582ac3cea95f360b7c27baab70fa979c09aec82d61c503bcaee81b0f5d2"
+    },
+    "exit_proof": {
+      "path": "runs/feature_engineering-build_dataset_24h-20261229-200857-f5b133_exit_proof.json",
+      "sha256": "63ffea6d242cb537a8c620d0ede0d8258a5ad0f70a65175dde18a26fb4cec24e",
+      "exit_code": 0
+    },
+    "coverage_stats": {
+      "path": "data/processed/jev_dataset_24h_20261229-coverage_stats.json",
+      "sha256": "7c273f0edd5a2dafe6a26d1de02583f8def108ad77d98c62dfd955942e2a13df"
+    }
+  },
+  "features": {
+    "numeric_count": 290,
+    "numeric_list_sha256": "98cf14ca53e9296260a0bb4324365a58472c62645462c2d131a9899bdc94ae69",
+    "matches_ab_manifest": true,
+    "note": "liste des 290 features identique à configs/jev_ab_20261229.json → loaders A/B (ab_loader) réutilisables tels quels"
+  },
+  "split": {
+    "formula": "n_val = max(1, int(n * 0.15)) (finetune.py, val_ratio=0.15)",
+    "train": {
+      "start": 0,
+      "end": 44173,
+      "count": 44174
+    },
+    "validation": {
+      "start": 44174,
+      "end": 51968,
+      "count": 7795
+    }
+  },
+  "snapshot_policy": {
+    "policy": "pre_match",
+    "grace_hours_after_match_end": 24,
+    "accepted_leakage": "LP +/-20-30 (delta LP du match inclus dans le snapshot fetché pendant la grâce)",
+    "written_confirmation": "CONFIRMÉ PAR ÉCRIT (session Collecte, 29/12) : politique pre_match + grâce 24 h après la FIN du match ; fuite LP ±20–30 explicitement ACCEPTÉE (décision utilisateur) ; ce dataset ne doit jamais être présenté comme « strict pré-match ». Variante strict non construite (2e run pipeline --strict-snapshots requis)."
+  },
+  "coverage_reference": {
+    "subgroups": {
+      "all": {
+        "any_real_rank": 51414,
+        "both_coverage_positive": 51963,
+        "both_coverage_ge_0_8": 51935,
+        "both_coverage_eq_1": 51913,
+        "coverage_missing": 0
+      },
+      "train": {
+        "any_real_rank": 43649,
+        "both_coverage_positive": 44168,
+        "both_coverage_ge_0_8": 44140,
+        "both_coverage_eq_1": 44118,
+        "coverage_missing": 0
+      },
+      "validation": {
+        "any_real_rank": 7765,
+        "both_coverage_positive": 7795,
+        "both_coverage_ge_0_8": 7795,
+        "both_coverage_eq_1": 7795,
+        "coverage_missing": 0
+      }
+    },
+    "real_rank_by_split": {
+      "train": 43649,
+      "validation": 7765
+    },
+    "real_rank_overall": 51414,
+    "by_patch": {
+      "16.24": {
+        "count": 51969,
+        "real_rank": 51414,
+        "real_rank_pct": 98.93
+      }
+    },
+    "by_region": {
+      "BR1": {
+        "count": 3720,
+        "real_rank": 3720,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4965
+      },
+      "EUN1": {
+        "count": 3729,
+        "real_rank": 3729,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4934
+      },
+      "EUW1": {
+        "count": 5156,
+        "real_rank": 4617,
+        "real_rank_pct": 89.55,
+        "blue_win_rate": 0.4886
+      },
+      "JP1": {
+        "count": 3731,
+        "real_rank": 3731,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4918
+      },
+      "KR": {
+        "count": 3983,
+        "real_rank": 3983,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.5034
+      },
+      "LA1": {
+        "count": 3714,
+        "real_rank": 3714,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4943
+      },
+      "LA2": {
+        "count": 3717,
+        "real_rank": 3717,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4886
+      },
+      "NA1": {
+        "count": 3751,
+        "real_rank": 3751,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4975
+      },
+      "OC1": {
+        "count": 3403,
+        "real_rank": 3403,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.5048
+      },
+      "RU": {
+        "count": 2687,
+        "real_rank": 2687,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.5207
+      },
+      "SG2": {
+        "count": 3408,
+        "real_rank": 3408,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4833
+      },
+      "TR1": {
+        "count": 3650,
+        "real_rank": 3650,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.4792
+      },
+      "TW2": {
+        "count": 3375,
+        "real_rank": 3375,
+        "real_rank_pct": 100.0,
+        "blue_win_rate": 0.507
+      },
+      "VN2": {
+        "count": 3945,
+        "real_rank": 3929,
+        "real_rank_pct": 99.59,
+        "blue_win_rate": 0.5118
+      }
+    },
+    "blue_win_rate": 0.4965845022994477,
+    "nan_prompts": 0,
+    "subgroup_definitions": "masques ab_loader.build_coverage_subgroups sur les 6 colonnes COVERAGE_COLUMNS (any_real_rank, both_coverage_positive, both_coverage_ge_0_8, both_coverage_eq_1, coverage_missing)"
+  },
+  "limits": [
+    "~2,2 jours de matchs seulement (27/12 15:34 UTC → 29/12 19:44 UTC)",
+    "patch unique 16.24 (51 969/51 969 matchs) — diversité temporelle à accumuler",
+    "population ~7× plus petite que la paire A/B (348 988)",
+    "grâce 24 h : fuite LP ±20-30 acceptée, pas de variante strict"
+  ]
+}
