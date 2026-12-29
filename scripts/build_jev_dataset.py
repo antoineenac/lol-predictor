@@ -170,6 +170,7 @@ def build_jev_dataset(
     require_complete_roles: bool = True,
     parquet_suffix: str = "",
     restrict_to_match_ids: str | None = None,
+    raw_dir: Path = DATA_RAW,
 ) -> Path:
     """Construit le JSONL JEV et retourne son chemin.
 
@@ -192,6 +193,13 @@ def build_jev_dataset(
     parquets du pipeline sous un nom différent (sans écraser la référence) et
     ``restrict_to_match_ids`` (chemin d'un sidecar ``.match_ids.txt``) restreint
     la population à exactement les matchs d'un dataset figé de référence.
+
+    Inputs figés (reconstruction A/B contrôlée) : ``raw_dir`` pointe vers une
+    copie immuable de l'univers brut (``<raw_dir>/matches``,
+    ``<raw_dir>/players``, ``<raw_dir>/players_parquet``) — ``run_pipeline``
+    dérive tous ses inputs de ``raw_dir``. Permet de construire deux variantes
+    sur exactement les mêmes inputs pendant que la collecte continue d'écrire
+    dans le répertoire live.
     """
     suffix = f"_{min_rank_tier.lower()}" if min_rank_tier else ""
     # IMPORTANT : exporter depuis match_features_full.parquet (qui contient les
@@ -217,7 +225,7 @@ def build_jev_dataset(
                 job.set_progress(progress * 0.8, message)
 
         run_pipeline(
-            raw_dir=DATA_RAW,
+            raw_dir=raw_dir,
             output_dir=DATA_PROCESSED,
             min_rank_tier=min_rank_tier,
             progress_callback=report,
@@ -281,7 +289,7 @@ def build_jev_dataset(
     # Matchs avec contextes joueurs COMPLETS (sinon features imputées neutres).
     # Le dédoublonnage (match_id, puuid) de load_player_contexts garantit que
     # le compte = nombre de joueurs distincts enrichis pour ce match.
-    contexts = load_player_contexts(DATA_RAW / "players")
+    contexts = load_player_contexts(raw_dir / "players")
     counts = contexts["match_id"].value_counts()
     complete_match_ids = set(counts[counts >= MIN_CONTEXTS_PER_MATCH].index)
     partial = int((counts < MIN_CONTEXTS_PER_MATCH).sum())
@@ -471,6 +479,16 @@ def main() -> None:
             "la population à exactement ces matchs (variante appariée A/B)."
         ),
     )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=DATA_RAW,
+        help=(
+            "Répertoire racine des inputs bruts (défaut: data/raw). Pointer vers une "
+            "copie figée (ex: data/frozen/jev_ab_20261228) pour reconstruire des "
+            "variantes sur des inputs identiques pendant que la collecte continue."
+        ),
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     args = parser.parse_args()
 
@@ -507,6 +525,7 @@ def main() -> None:
             require_complete_roles=not args.allow_incomplete_roles,
             parquet_suffix=args.parquet_suffix,
             restrict_to_match_ids=args.restrict_to_match_ids,
+            raw_dir=args.raw_dir,
         )
 
 

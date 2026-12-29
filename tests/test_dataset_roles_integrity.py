@@ -329,8 +329,10 @@ def test_variante_fraiche_lit_le_parquet_full(tmp_path: Path, monkeypatch) -> No
     processed.mkdir()
     raw = tmp_path / "raw"
     raw.mkdir()
+    captured = {}
 
     def fake_run_pipeline(raw_dir, output_dir, **kwargs):
+        captured["raw_dir"] = raw_dir
         suffix = kwargs.get("output_suffix", "")
         row = {
             "match_id": "M1",
@@ -362,9 +364,13 @@ def test_variante_fraiche_lit_le_parquet_full(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setattr(builder, "load_player_contexts", fake_load_contexts)
 
     out = builder.build_jev_dataset(
-        skip_pipeline=False, output_name="variant.jsonl", parquet_suffix="_strict"
+        skip_pipeline=False,
+        output_name="variant.jsonl",
+        parquet_suffix="_strict",
+        raw_dir=raw,  # inputs figés : propagés au pipeline et au chargeur de contextes
     )
 
+    assert captured["raw_dir"] == raw  # raw_dir bien transmis à run_pipeline
     line = out.read_text(encoding="utf-8").strip().splitlines()[0]
     example = json.loads(line)
     assert "Inconnu" not in example["input"]  # vrais noms de champions lus
