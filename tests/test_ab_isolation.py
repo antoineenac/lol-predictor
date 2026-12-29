@@ -207,3 +207,30 @@ def test_empreinte_univers_inclut_path_size_sha(tmp_path: Path) -> None:
     assert fingerprint(base) != fingerprint([{**base[0], "path": "matches/B.json"}])
     assert fingerprint(base) != fingerprint([{**base[0], "size": 101}])
     assert fingerprint(base) != fingerprint([{**base[0], "sha256": "y" * 64}])
+
+
+# ---------------------------------------------------------------------------
+# Smoke test : exécution directe des scripts (sys.path racine du projet)
+# Régression : ModuleNotFoundError: No module named 'src' quand les scripts
+# sont lancés comme `python scripts/xxx.py` (le builder a le boilerplate
+# sys.path, les nouveaux scripts l'avaient oublié — pytest ne le voyait pas).
+# ---------------------------------------------------------------------------
+
+
+def test_scripts_executables_en_direct() -> None:
+    import subprocess
+    import sys as _sys
+
+    root = Path(__file__).resolve().parent.parent
+    python = _sys.executable
+    for script in (
+        "scripts/verify_ab_isolation.py",
+        "scripts/verify_frozen_copy.py",
+        "scripts/freeze_manifest.py",
+    ):
+        # Sans arguments : doit échouer sur l'usage/argv, PAS sur l'import de src
+        r = subprocess.run(
+            [python, script], cwd=root, capture_output=True, text=True, timeout=120
+        )
+        err = r.stderr + r.stdout
+        assert "ModuleNotFoundError" not in err, f"{script}: {err[-400:]}"

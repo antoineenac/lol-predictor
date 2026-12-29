@@ -18,12 +18,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.utils.job_registry import track_job  # noqa: E402
+
 SOURCE_DIRS = ("matches", "players", "players_parquet")
 
 
 def main() -> int:
-    from src.utils.job_registry import track_job
-
     frozen_root, live_root = Path(sys.argv[1]), Path(sys.argv[2])
     with track_job(
         script="data.verify_frozen_copy",

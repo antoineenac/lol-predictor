@@ -27,7 +27,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import pandas as pd
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+import pandas as pd  # noqa: E402
+
+from src.utils.job_registry import track_job  # noqa: E402
 
 #: Sous-chaînes identifiant les colonnes dérivées des snapshots joueurs
 #: (rang League-V4 / mastery Champion-Mastery / couverture pré-match).
@@ -114,8 +119,6 @@ def main() -> int:
         return 2
     grace_path, strict_path = Path(sys.argv[1]), Path(sys.argv[2])
     sidecar_grace, sidecar_strict, sidecar_target = map(Path, sys.argv[3:6])
-
-    from src.utils.job_registry import track_job
 
     with track_job(
         script="data.verify_ab_isolation",

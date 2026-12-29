@@ -20,6 +20,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.utils.job_registry import track_job  # noqa: E402
+
 SOURCE_DIRS = ("matches", "players", "players_parquet")
 CODE_FILES = [
     "scripts/build_jev_dataset.py",
@@ -45,8 +50,6 @@ def git(*args: str) -> str:
 
 
 def main() -> None:
-    from src.utils.job_registry import track_job
-
     root = Path(sys.argv[1])
     assert root.is_dir(), f"{root} introuvable"
 
