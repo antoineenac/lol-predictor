@@ -618,6 +618,51 @@ def test_failure_report_written(tmp_path: Path) -> None:
     assert report["full_ab_mapping_validated"] is False
 
 
+def test_unexpected_error_writes_failure_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Une exception inattendue (RuntimeError) écrit aussi un rapport d'échec.
+
+    Contre-exemple JEV : format_training_example mocké pour lever
+    RuntimeError("boom inattendu") — avant le filet except Exception, aucun
+    rapport n'était écrit.
+    """
+    manifest_path = make_full_stream_pair(tmp_path)
+
+    def _boom(*args: object, **kwargs: object) -> dict:
+        raise RuntimeError("boom inattendu")
+
+    monkeypatch.setattr(
+        "scripts.validate_ab_full_stream.format_training_example", _boom
+    )
+    with pytest.raises(RuntimeError, match="boom inattendu"):
+        run_validation(
+            manifest_path,
+            tmp_path,
+            verify_sha256=True,
+            launched_by="pytest",
+            registry_dir=tmp_path,
+        )
+    reports = list(tmp_path.glob("*_report.json"))
+    assert len(reports) == 1
+    report = json.loads(reports[0].read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert report["error"] == "RuntimeError: boom inattendu"
+    assert report["full_dataset_validated"] is False
+    assert report["full_jsonl_stream_validated"] is False
+    assert report["full_numeric_alignment_validated"] is False
+    assert report["full_prompts_validated"] is False
+    assert report["full_ab_mapping_validated"] is False
+    job_files = [
+        path
+        for path in tmp_path.glob("*.json")
+        if path.name != "manifest.json" and not path.name.endswith("_report.json")
+    ]
+    assert len(job_files) == 1
+    job = json.loads(job_files[0].read_text(encoding="utf-8"))
+    assert job["status"] == "failed"
+
+
 def test_dependencies_tracked_in_git() -> None:
     """Toutes les dépendances du script sont trackées (archive propre importable)."""
     dependencies = [

@@ -23,11 +23,12 @@ déjà testés de ``src/feature_engineering/ab_loader.py`` :
    (seek + readline + json.loads). Seule une ligne de prompt est en mémoire à
    la fois. La validation de schéma de chaque ligne JSONL est déjà assurée par
    le passage ``load_ab_numeric_split`` (même fichier, mêmes lignes).
-4. **Contrôle A/B apparié** : sidecars comparés octet par octet, puis IDs,
-   timestamps et labels comparés ligne à ligne entre ``grace24h`` et ``strict``.
-   Les colonnes de couverture/rang ne sont **volontairement pas** comparées entre
-   variantes : ce sont précisément le traitement A/B (colonnes snapshot-derived,
-   divergence attendue, preuve d'isolation externe).
+4. **Contrôle A/B apparié** (exécuté **avant** les passes de prompts, pour
+   échouer tôt) : sidecars comparés octet par octet, puis IDs, timestamps et
+   labels comparés ligne à ligne entre ``grace24h`` et ``strict``. Les colonnes
+   de couverture/rang ne sont **volontairement pas** comparées entre variantes :
+   ce sont précisément le traitement A/B (colonnes snapshot-derived, divergence
+   attendue, preuve d'isolation externe).
 
 Le rapport ne porte ``full_dataset_validated=true`` que si la conjonction
 complète passe : streaming JSONL **ET** alignement numérique **ET** prompts
@@ -35,8 +36,17 @@ complète passe : streaming JSONL **ET** alignement numérique **ET** prompts
 des deux variantes. En mode complet, la vérification SHA est **obligatoire**
 (``--skip-sha-verify`` n'est accepté qu'avec ``--smoke-rows``). En mode
 ``--smoke-rows N``, le scope reste ``smoke_only_not_certification`` et
-``full_dataset_validated`` reste ``false``. Un rapport d'échec (erreur + flags
-à ``false``) est écrit dans tous les cas.
+``full_dataset_validated`` reste ``false``.
+
+**Rapports d'échec** : toute exception survenant **pendant le job** (y compris
+inattendue, ex. ``RuntimeError`` d'un encodeur) écrit un rapport ``ok=false``
+avec le message d'erreur et les flags de certification à ``false``, puis est
+re-levée (le registre marque le job ``failed``). Les erreurs survenant **avant
+le démarrage du job** (arguments CLI invalides, manifeste illisible,
+``ValueError`` « mode complet sans SHA ») ne peuvent produire **ni entrée de
+job ni rapport** : elles échouent avant l'ouverture du registre. Les
+interruptions (``KeyboardInterrupt``/``SystemExit``) propagent sans rapport,
+mais le registre marque quand même le job ``failed``.
 
 **Statut : préparé à la demande de la session JEV, en attente du feu vert
 utilisateur pour les baselines. Ne pas lancer en l'état.**
@@ -262,11 +272,16 @@ def run_validation(
 
     Returns:
         Le rapport de certification (aussi écrit dans <registry>/<job_id>_report.json,
-        y compris en cas d'échec avec ``ok=false`` et le message d'erreur).
+        y compris en cas d'échec pendant le job : ``ok=false``, message d'erreur et
+        flags de certification à ``false``, pour toute exception y compris
+        inattendue). Les erreurs avant le démarrage du job (manifeste illisible,
+        ValueError mode complet sans SHA) ne produisent ni job ni rapport.
 
     Raises:
-        ValueError: Mode complet sans vérification SHA.
+        ValueError: Mode complet sans vérification SHA (avant le démarrage du job).
         AbIntegrityError: À la première divergence détectée.
+        Exception: Toute erreur inattendue pendant le job, après écriture du
+            rapport d'échec.
     """
     full_mode = smoke_rows is None
     if full_mode and not verify_sha256:
@@ -352,7 +367,7 @@ def run_validation(
 
             paired: dict[str, dict[str, Any]] = {}
             for index, variant in enumerate(VARIANTS):
-                base = 0.15 + 0.4 * index
+                base = 0.10 + 0.25 * index
                 meta = manifest["variants"][variant]
                 job.set_progress(base, f"Alignement numérique + mapping {variant}")
                 data = load_ab_numeric_split(
@@ -433,10 +448,31 @@ def run_validation(
                     "parquet_columns": int(meta["parquet_columns"]),
                 }
                 del data
-
-                job.set_progress(
-                    base + 0.2, f"Réencodage prompts octet par octet {variant}"
+                print(
+                    f"{variant}: alignement numérique OK ({expected_rows} lignes x "
+                    f"{len(manifest['features']['numeric'])} features)",
+                    flush=True,
                 )
+
+            job.set_progress(
+                0.60, "Contrôle A/B apparié (sidecars, IDs, timestamps, labels)"
+            )
+            sidecar_bytes = {
+                variant: (
+                    data_dir / manifest["variants"][variant]["sidecar"]
+                ).read_bytes()
+                for variant in VARIANTS
+            }
+            report["pair_checks"] = _verify_paired_ab(paired, sidecar_bytes)
+
+            # Les passes de prompts (coûteuses) ne démarrent qu'après le
+            # contrôle apparié : une divergence A/B échoue ainsi tôt.
+            for index, variant in enumerate(VARIANTS):
+                job.set_progress(
+                    0.65 + 0.15 * index,
+                    f"Réencodage prompts octet par octet {variant}",
+                )
+                meta = manifest["variants"][variant]
                 ids = load_ab_sidecar(
                     variant,
                     manifest_path=manifest_path,
@@ -454,21 +490,10 @@ def run_validation(
                 ] = "byte_exact_string_equality_include_structured_bounded_memory"
                 report["variants"][variant]["prompt_include_structured"] = True
                 print(
-                    f"{variant}: OK ({expected_rows} lignes x "
-                    f"{len(manifest['features']['numeric'])} features + prompts exacts)",
+                    f"{variant}: prompts OK ({expected_rows} prompts exacts "
+                    "octet par octet)",
                     flush=True,
                 )
-
-            job.set_progress(
-                0.95, "Contrôle A/B apparié (sidecars, IDs, timestamps, labels)"
-            )
-            sidecar_bytes = {
-                variant: (
-                    data_dir / manifest["variants"][variant]["sidecar"]
-                ).read_bytes()
-                for variant in VARIANTS
-            }
-            report["pair_checks"] = _verify_paired_ab(paired, sidecar_bytes)
 
             if full_mode:
                 report["full_jsonl_stream_validated"] = True
@@ -493,9 +518,23 @@ def run_validation(
             mode_label = "Certification" if full_mode else "Smoke"
             job.set_progress(1.0, f"{mode_label} OK — {report_path.name}")
             print(f"REPORT: {report_path}", flush=True)
-        except AbIntegrityError as exc:
+        except Exception as exc:
+            # Filet de sécurité : TOUTE exception pendant le job (y compris
+            # inattendue, ex. RuntimeError d'un encodeur) produit un rapport
+            # d'échec avec les flags de certification à false, puis est
+            # re-levée pour que track_job marque le job failed.
+            # KeyboardInterrupt/SystemExit (BaseException) propagent sans
+            # rapport ; le registre marque quand même le job failed.
             report["ok"] = False
             report["error"] = f"{type(exc).__name__}: {exc}"
+            for flag in (
+                "full_dataset_validated",
+                "full_jsonl_stream_validated",
+                "full_numeric_alignment_validated",
+                "full_prompts_validated",
+                "full_ab_mapping_validated",
+            ):
+                report[flag] = False
             report_path.write_text(
                 json.dumps(report, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -561,6 +600,11 @@ def main() -> int:
         )
     except (AbIntegrityError, ValueError) as exc:
         print(f"ECHEC CERTIFICATION: {exc}", flush=True)
+        return 1
+    except Exception as exc:  # noqa: BLE001 — frontière CLI : convertir toute
+        # erreur inattendue en exit 1 (le rapport d'échec a déjà été écrit
+        # dans run_validation ; ici on ne fait qu'afficher et retourner le code)
+        print(f"ECHEC INATTENDU: {type(exc).__name__}: {exc}", flush=True)
         return 1
     if report["full_dataset_validated"]:
         print(
