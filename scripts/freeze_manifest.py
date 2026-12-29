@@ -67,6 +67,27 @@ def main() -> None:
         print(f"VERDICT : {'✅ MANIFESTE COHÉRENT' if ok and not malformed and not dupes else '❌ MANIFESTE À NETTOYER'}")
         sys.exit(0 if ok and not malformed and not dupes else 1)
 
+    # Mode --verify : PREUVE DE CONTENU — re-hash complet + comparaison de
+    # l'universe_sha256 au header (à exécuter avant chaque build, revue JEV).
+    if "--verify" in sys.argv:
+        with track_job(
+            script="data.freeze_manifest_verify",
+            objective=f"Preuve de contenu de l'univers figé {root.name} (re-hash complet)",
+            launched_by="agent:performance",
+        ) as job:
+            job.set_progress(0.05, "Re-hash complet de l'univers figé…")
+            ok, report = verify_universe(root)
+            print(f"Structurel : {report.get('structural')}", flush=True)
+            print(f"Mismatches contenu : {len(report.get('mismatches', []))}", flush=True)
+            for path, why in report.get("mismatches", [])[:10]:
+                print(f"   ❌ {path}: {why}", flush=True)
+            print(f"universe_sha256 header : {report.get('universe_sha256_header')}", flush=True)
+            print(f"universe_sha256 re-hash: {report.get('universe_sha256_rehash')}", flush=True)
+            print(f"{'✅' if report.get('universe_match') else '❌'} univers identiques", flush=True)
+            print(f"\nVERDICT : {'✅ PREUVE DE CONTENU — inputs identiques au manifeste' if ok else '❌ CONTENT DIFFERS — ne pas lancer de build'}")
+            job.set_progress(1.0, "Preuve de contenu OK" if ok else "ÉCHEC preuve de contenu")
+            sys.exit(0 if ok else 1)
+
     with track_job(
         script="data.freeze_manifest",
         objective=f"Manifeste SHA-256 de l'univers figé {root.name}",
@@ -80,9 +101,12 @@ def load_manifest_entries(jsonl_path: Path) -> tuple[list[dict], int, int]:
     dernière ligne tronquée par un crash ne doit pas faire échouer la reprise).
 
     Retourne (entrées dédupliquées par path, nb lignes malformées quarantaisées,
-    nb doublons ignorés). Les entrées malformées sont ignorées avec warning ;
-    en cas de doublon on garde la première occurrence (copie figée immuable :
-    même path ⇒ même contenu ⇒ même hash).
+    nb doublons identiques ignorés).
+
+    Doublons (revue JEV 29/12) : strictement identiques (même size + sha) →
+    dédupliqués silencieusement ; **conflictuels** (même path, size ou sha
+    différents) → ValueError : on ne garde jamais silencieusement un hash
+    potentiellement obsolète.
     """
     entries: dict[str, dict] = {}
     malformed = 0
@@ -103,12 +127,81 @@ def load_manifest_entries(jsonl_path: Path) -> tuple[list[dict], int, int]:
                 malformed += 1
                 continue
             if path in entries:
-                dupes += 1
-                continue
+                prev = entries[path]
+                if prev["size"] == size and prev["sha256"] == sha:
+                    dupes += 1
+                    continue
+                raise ValueError(
+                    f"Doublon CONFLICTUEL dans le manifeste : {path} "
+                    f"(size {prev['size']} vs {size}, sha {prev['sha256'][:12]}… vs {sha[:12]}…) — "
+                    "re-hash complet requis, reprise avortée"
+                )
             entries[path] = {"path": path, "size": size, "sha256": sha}
     if malformed or dupes:
-        print(f"WARNING manifeste : {malformed} lignes malformées quarantaisées, {dupes} doublons ignorés", flush=True)
+        print(f"WARNING manifeste : {malformed} lignes malformées quarantaisées, {dupes} doublons identiques ignorés", flush=True)
     return list(entries.values()), malformed, dupes
+
+
+def compute_universe_sha(entries: list[dict]) -> str:
+    """Empreinte unique de l'univers : sha256 de « path|size|sha256 » triés
+    par path (revue JEV : inclure path + taille, pas seulement les sha)."""
+    universe = hashlib.sha256()
+    for e in sorted(entries, key=lambda e: e["path"]):
+        universe.update(f"{e['path']}|{e['size']}|{e['sha256']}\n".encode())
+    return universe.hexdigest()
+
+
+def verify_universe(root: Path) -> tuple[bool, dict]:
+    """Preuve d'IDENTITÉ DU CONTENU (revue JEV 29/12) : re-hash complet de
+    tous les fichiers listés dans le manifeste, comparaison sha+taille par
+    fichier, recalcul de l'universe_sha256 et comparaison au header.
+
+    Le `--check` structurel seul ne prouve pas le contenu — c'est ce mode
+    `--verify` qui porte la preuve, à exécuter avant chaque build.
+    Retourne (ok, rapport).
+    """
+    jsonl_path = root / "MANIFEST_files.jsonl"
+    header_path = root / "MANIFEST_header.json"
+    report: dict = {"ok": False}
+    if not jsonl_path.exists() or not header_path.exists():
+        report["error"] = "manifeste absent — lancer d'abord le hashage initial"
+        return False, report
+    header = json.loads(header_path.read_text(encoding="utf-8"))
+    entries, malformed, dupes = load_manifest_entries(jsonl_path)
+
+    struct_ok, struct_msg = verify_manifest_consistency(root, entries)
+    report["structural"] = struct_msg
+    report["malformed"] = malformed
+    report["dupes"] = dupes
+
+    mismatches = []
+    rehashed = []
+    for i, e in enumerate(entries):
+        p = root / e["path"]
+        if not p.is_file():
+            mismatches.append((e["path"], "fichier absent"))
+            continue
+        size = p.stat().st_size
+        sha = sha256_file(p)
+        if size != e["size"] or sha != e["sha256"]:
+            mismatches.append((e["path"], f"size {e['size']}→{size}, sha {e['sha256'][:12]}…→{sha[:12]}…"))
+        rehashed.append({"path": e["path"], "size": size, "sha256": sha})
+        if (i + 1) % 50000 == 0:
+            print(f"  verify: {i + 1:,}/{len(entries):,} re-hashés", flush=True)
+
+    new_universe_sha = compute_universe_sha(rehashed)
+    report["mismatches"] = mismatches
+    report["universe_sha256_header"] = header.get("universe_sha256")
+    report["universe_sha256_rehash"] = new_universe_sha
+    report["universe_match"] = new_universe_sha == header.get("universe_sha256")
+    report["ok"] = (
+        struct_ok
+        and not malformed
+        and not dupes
+        and not mismatches
+        and report["universe_match"]
+    )
+    return report["ok"], report
 
 
 def verify_manifest_consistency(root: Path, entries: list[dict]) -> tuple[bool, str]:
@@ -174,12 +267,8 @@ def _run(root: Path, job) -> None:
     finally:
         out_f.close()
 
-    # Empreinte unique de l'univers : sha256 de « path|size|sha256 » triés par
-    # path (revue JEV : inclure path + taille, pas seulement les sha triés).
-    universe = hashlib.sha256()
-    for e in sorted(entries, key=lambda e: e["path"]):
-        universe.update(f"{e['path']}|{e['size']}|{e['sha256']}\n".encode())
-    universe_sha = universe.hexdigest()
+    # Empreinte unique de l'univers (fonction partagée avec --verify)
+    universe_sha = compute_universe_sha(entries)
 
     # Empreinte du code (sources feature engineering + builder)
     code_sha = hashlib.sha256()

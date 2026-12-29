@@ -230,7 +230,8 @@ def test_scripts_executables_en_direct() -> None:
     ):
         # Sans arguments : doit échouer sur l'usage/argv, PAS sur l'import de src
         r = subprocess.run(
-            [python, script], cwd=root, capture_output=True, text=True, timeout=120
+            [python, script], cwd=root, capture_output=True, text=True,
+            encoding="utf-8", timeout=120,
         )
         err = r.stderr + r.stdout
         assert "ModuleNotFoundError" not in err, f"{script}: {err[-400:]}"
@@ -360,8 +361,84 @@ def test_cli_population_incompatible_exit1_propre(tmp_path: Path) -> None:
         cwd=root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=300,
     )
     assert r.returncode == 1, f"exit={r.returncode}\n{r.stdout[-500:]}\n{r.stderr[-500:]}"
     assert "KeyError" not in r.stderr
     assert "Traceback" not in r.stderr
+
+
+# ---------------------------------------------------------------------------
+# Revue JEV 29/12 (2e round) — doublons conflictuels + preuve de contenu --verify
+# ---------------------------------------------------------------------------
+
+
+def test_doublon_conflictuel_leve_valueerror(tmp_path: Path) -> None:
+    """Même path mais taille/SHA différents → ValueError (pas de hash obsolète
+    conservé silencieusement)."""
+    import pytest
+
+    from scripts.freeze_manifest import load_manifest_entries
+
+    j = tmp_path / "MANIFEST_files.jsonl"
+    j.write_text(
+        '{"path": "matches/A.json", "size": 100, "sha256": "' + "a" * 64 + '"}\n'
+        '{"path": "matches/A.json", "size": 999, "sha256": "' + "b" * 64 + '"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="CONFLICTUEL"):
+        load_manifest_entries(j)
+
+
+def test_verify_universe_detecte_modification_contenu(tmp_path: Path) -> None:
+    """--verify : re-hash complet ; un fichier modifié après le manifeste
+    (même taille, contenu différent) doit faire échouer la preuve."""
+    import json as _json
+
+    from scripts.freeze_manifest import compute_universe_sha, verify_universe
+
+    root = tmp_path / "frozen"
+    (root / "matches").mkdir(parents=True)
+    f = root / "matches" / "A.json"
+    f.write_text("contenu-original", encoding="utf-8")
+    import hashlib as _hl
+
+    sha = _hl.sha256(f.read_bytes()).hexdigest()
+    entries = [{"path": "matches/A.json", "size": f.stat().st_size, "sha256": sha}]
+    (root / "MANIFEST_files.jsonl").write_text(
+        "".join(_json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+    )
+    header = {"universe_sha256": compute_universe_sha(entries)}
+    (root / "MANIFEST_header.json").write_text(_json.dumps(header), encoding="utf-8")
+
+    # inchangé → preuve OK
+    ok, report = verify_universe(root)
+    assert ok is True
+    assert report["universe_match"] is True
+
+    # modification à TAILLE IDENTIQUE (le cas que le --check structurel rate)
+    f.write_text("contenu-modifie!", encoding="utf-8")  # même longueur
+    assert f.stat().st_size == entries[0]["size"]
+    ok, report = verify_universe(root)
+    assert ok is False
+    assert report["universe_match"] is False
+    assert len(report["mismatches"]) == 1
+
+
+def test_subprocess_encoding_utf8() -> None:
+    """Mineur revue JEV : le subprocess de test doit décoder en UTF-8
+    (warning cp1252 dans le thread lecteur)."""
+    import subprocess
+    import sys as _sys
+
+    root = Path(__file__).resolve().parent.parent
+    r = subprocess.run(
+        [_sys.executable, "scripts/verify_ab_isolation.py"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",  # décodage explicite des pipes
+        timeout=120,
+    )
+    assert "ModuleNotFoundError" not in (r.stderr + r.stdout)
