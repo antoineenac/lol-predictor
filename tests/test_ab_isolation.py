@@ -234,3 +234,134 @@ def test_scripts_executables_en_direct() -> None:
         )
         err = r.stderr + r.stdout
         assert "ModuleNotFoundError" not in err, f"{script}: {err[-400:]}"
+
+
+# ---------------------------------------------------------------------------
+# Revue JEV 29/12 — point 1 : reprise du manifeste sur ligne tronquée / doublons
+# ---------------------------------------------------------------------------
+
+
+def test_manifeste_reprise_ligne_tronquee(tmp_path: Path) -> None:
+    """Une dernière ligne tronquée (crash pendant l'écriture) ne doit pas
+    faire échouer la reprise : elle est quarantaisée."""
+    from scripts.freeze_manifest import load_manifest_entries
+
+    j = tmp_path / "MANIFEST_files.jsonl"
+    j.write_text(
+        '{"path": "matches/A.json", "size": 100, "sha256": "' + "a" * 64 + '"}\n'
+        '{"path": "matches/B.json", "size": 200, "sha256": "' + "b" * 64 + '"}\n'
+        '{"path": "matches/C.json"',  # ligne tronquée (crash)
+        encoding="utf-8",
+    )
+    entries, malformed, dupes = load_manifest_entries(j)
+    assert malformed == 1
+    assert dupes == 0
+    assert [e["path"] for e in entries] == ["matches/A.json", "matches/B.json"]
+
+
+def test_manifeste_reprise_doublons(tmp_path: Path) -> None:
+    """Des doublons (crash puis réécriture) sont dédupliqués (1re occurrence)."""
+    from scripts.freeze_manifest import load_manifest_entries
+
+    j = tmp_path / "MANIFEST_files.jsonl"
+    line = '{"path": "matches/A.json", "size": 100, "sha256": "' + "a" * 64 + '"}\n'
+    j.write_text(line + line + line, encoding="utf-8")
+    entries, malformed, dupes = load_manifest_entries(j)
+    assert malformed == 0
+    assert dupes == 2
+    assert len(entries) == 1
+
+
+def test_manifeste_coherence_acceptation(tmp_path: Path) -> None:
+    """Acceptation : lignes == chemins uniques == fichiers réels figés."""
+    from scripts.freeze_manifest import verify_manifest_consistency
+
+    root = tmp_path / "frozen"
+    (root / "matches").mkdir(parents=True)
+    (root / "matches" / "A.json").write_text("{}", encoding="utf-8")
+    (root / "matches" / "B.json").write_text("{}", encoding="utf-8")
+    entries = [
+        {"path": "matches/A.json", "size": 2, "sha256": "x" * 64},
+        {"path": "matches/B.json", "size": 2, "sha256": "y" * 64},
+    ]
+    ok, msg = verify_manifest_consistency(root, entries)
+    assert ok is True
+    # un fichier réel non listé → incohérent
+    (root / "matches" / "C.json").write_text("{}", encoding="utf-8")
+    ok, msg = verify_manifest_consistency(root, entries)
+    assert ok is False
+    # une entrée en trop → incohérent
+    ok, msg = verify_manifest_consistency(
+        root, entries + [{"path": "matches/Z.json", "size": 1, "sha256": "z" * 64}]
+    )
+    assert ok is False
+
+
+# ---------------------------------------------------------------------------
+# Revue JEV 29/12 — point 2 : verify_frozen_copy = heuristique, compteurs justes
+# ---------------------------------------------------------------------------
+
+
+def test_verify_frozen_copy_heuristique(tmp_path: Path) -> None:
+    from scripts.verify_frozen_copy import compare_sizes
+
+    frozen = tmp_path / "frozen"
+    live = tmp_path / "live"
+    for root in (frozen, live):
+        (root / "matches").mkdir(parents=True)
+    # identique des deux côtés
+    (frozen / "matches" / "A.json").write_text("aaaa", encoding="utf-8")
+    (live / "matches" / "A.json").write_text("aaaa", encoding="utf-8")
+    # ajout post-copie côté live uniquement (normal, pas une anomalie)
+    (live / "matches" / "B.json").write_text("bbbb", encoding="utf-8")
+    report = compare_sizes(frozen, live)
+    assert report["ok"] is True
+    assert report["only_in_live"] == 1
+    assert report["missing_in_live"] == []
+    assert report["size_mismatches"] == []
+
+    # troncature probable : figé plus petit que le live → anomalie
+    (frozen / "matches" / "A.json").write_text("aa", encoding="utf-8")
+    report = compare_sizes(frozen, live)
+    assert report["ok"] is False
+    assert len(report["size_mismatches"]) == 1
+
+    # figé absent du live → anomalie (compteur missing_in_live, pas only_in_live)
+    (frozen / "matches" / "A.json").unlink()
+    (live / "matches" / "A.json").unlink()
+    (frozen / "matches" / "C.json").write_text("cccc", encoding="utf-8")
+    report = compare_sizes(frozen, live)
+    assert report["ok"] is False
+    assert report["missing_in_live"] == ["C.json"]
+
+
+# ---------------------------------------------------------------------------
+# Revue JEV 29/12 — point 3 : exit 1 propre sur population incompatible (CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_population_incompatible_exit1_propre(tmp_path: Path) -> None:
+    """compare_parquets retourne tôt sur mismatch de population : main() ne
+    doit pas lever de KeyError — exit 1 propre exigé (subprocess)."""
+    import subprocess
+    import sys as _sys
+
+    root = Path(__file__).resolve().parent.parent
+    g = _make_parquet(n=5)
+    s = _make_parquet(n=3)  # population incompatible
+    gp = tmp_path / "g.parquet"
+    sp = tmp_path / "s.parquet"
+    g.to_parquet(gp, index=False)
+    s.to_parquet(sp, index=False)
+    sc = tmp_path / "cible.match_ids.txt"
+    sc.write_text("\n".join(_ids(5)) + "\n", encoding="utf-8")
+    r = subprocess.run(
+        [_sys.executable, "scripts/verify_ab_isolation.py", str(gp), str(sp), str(sc), str(sc), str(sc)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert r.returncode == 1, f"exit={r.returncode}\n{r.stdout[-500:]}\n{r.stderr[-500:]}"
+    assert "KeyError" not in r.stderr
+    assert "Traceback" not in r.stderr

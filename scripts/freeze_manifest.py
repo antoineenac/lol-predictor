@@ -25,6 +25,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.utils.job_registry import track_job  # noqa: E402
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 SOURCE_DIRS = ("matches", "players", "players_parquet")
 CODE_FILES = [
     "scripts/build_jev_dataset.py",
@@ -53,6 +57,16 @@ def main() -> None:
     root = Path(sys.argv[1])
     assert root.is_dir(), f"{root} introuvable"
 
+    # Mode --check : vérifie uniquement la cohérence d'un manifeste existant
+    # (lignes == chemins uniques == fichiers réels), sans re-hasher.
+    if "--check" in sys.argv:
+        entries, malformed, dupes = load_manifest_entries(root / "MANIFEST_files.jsonl")
+        ok, msg = verify_manifest_consistency(root, entries)
+        print(f"Entries: {len(entries):,} (malformées: {malformed}, doublons: {dupes})")
+        print(msg)
+        print(f"VERDICT : {'✅ MANIFESTE COHÉRENT' if ok and not malformed and not dupes else '❌ MANIFESTE À NETTOYER'}")
+        sys.exit(0 if ok and not malformed and not dupes else 1)
+
     with track_job(
         script="data.freeze_manifest",
         objective=f"Manifeste SHA-256 de l'univers figé {root.name}",
@@ -61,22 +75,74 @@ def main() -> None:
         _run(root, job)
 
 
+def load_manifest_entries(jsonl_path: Path) -> tuple[list[dict], int, int]:
+    """Recharge un manifeste existant de façon tolérante (revue JEV : une
+    dernière ligne tronquée par un crash ne doit pas faire échouer la reprise).
+
+    Retourne (entrées dédupliquées par path, nb lignes malformées quarantaisées,
+    nb doublons ignorés). Les entrées malformées sont ignorées avec warning ;
+    en cas de doublon on garde la première occurrence (copie figée immuable :
+    même path ⇒ même contenu ⇒ même hash).
+    """
+    entries: dict[str, dict] = {}
+    malformed = 0
+    dupes = 0
+    if not jsonl_path.exists():
+        return [], 0, 0
+    with open(jsonl_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+                path = e["path"]
+                size = e["size"]
+                sha = e["sha256"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                malformed += 1
+                continue
+            if path in entries:
+                dupes += 1
+                continue
+            entries[path] = {"path": path, "size": size, "sha256": sha}
+    if malformed or dupes:
+        print(f"WARNING manifeste : {malformed} lignes malformées quarantaisées, {dupes} doublons ignorés", flush=True)
+    return list(entries.values()), malformed, dupes
+
+
+def verify_manifest_consistency(root: Path, entries: list[dict]) -> tuple[bool, str]:
+    """Cohérence d'acceptation (revue JEV) : lignes physiques == chemins uniques
+    == fichiers réels figés (hors fichiers MANIFEST_* eux-mêmes)."""
+    paths = [e["path"] for e in entries]
+    unique = set(paths)
+    real = {
+        str(p.relative_to(root)).replace("\\", "/")
+        for sub in SOURCE_DIRS
+        for p in (root / sub).rglob("*")
+        if p.is_file()
+    }
+    ok = len(paths) == len(unique) == len(real) and unique == real
+    msg = (
+        f"lignes={len(paths):,} uniques={len(unique):,} réels={len(real):,} "
+        f"{'✅ cohérents' if ok else '❌ INCOHÉRENT (manquant=' + str(len(real - unique)) + ', en trop=' + str(len(unique - real)) + ')'}"
+    )
+    return ok, msg
+
+
 def _run(root: Path, job) -> None:
     out_jsonl = root / "MANIFEST_files.jsonl"
 
-    # Reprise sur incident : recharge les entrées déjà hashées (écriture
-    # incrémentale — un crash ne perd que les dernières lignes non flushées).
-    done: dict[str, dict] = {}
-    if out_jsonl.exists():
-        with open(out_jsonl, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    e = json.loads(line)
-                    done[e["path"]] = e
-        print(f"Reprise : {len(done):,} fichiers déjà hashés", flush=True)
-
-    entries: list[dict] = list(done.values())
+    # Reprise sur incident : recharge tolérante + dédupliquée, puis réécriture
+    # propre du manifeste avant d'appendre (revue JEV : ligne tronquée / doublons).
+    existing, malformed, dupes = load_manifest_entries(out_jsonl)
+    if existing:
+        print(f"Reprise : {len(existing):,} entrées rechargées ({malformed} malformées, {dupes} doublons)", flush=True)
+        with open(out_jsonl, "w", encoding="utf-8") as f:
+            for e in existing:
+                f.write(json.dumps(e) + "\n")
+    entries: list[dict] = list(existing)
+    done_paths = {e["path"] for e in existing}
     out_f = open(out_jsonl, "a", encoding="utf-8")
     try:
         for sub in SOURCE_DIRS:
@@ -89,11 +155,12 @@ def _run(root: Path, job) -> None:
             n_new = 0
             for i, p in enumerate(files):
                 rel = str(p.relative_to(root)).replace("\\", "/")
-                if rel in done:
+                if rel in done_paths:
                     continue
                 e = {"path": rel, "size": p.stat().st_size, "sha256": sha256_file(p)}
                 out_f.write(json.dumps(e) + "\n")
                 entries.append(e)
+                done_paths.add(rel)
                 n_new += 1
                 if n_new % 500 == 0:
                     out_f.flush()
@@ -139,10 +206,22 @@ def _run(root: Path, job) -> None:
     }
 
     # Le JSONL est déjà écrit incrémentalement ci-dessus — on ne le réécrit pas.
+    # Cohérence d'acceptation (revue JEV) : lignes == chemins uniques == fichiers réels
+    consistent, consistency_msg = verify_manifest_consistency(root, entries)
+    header["consistency_ok"] = consistent
+    header["consistency_msg"] = consistency_msg
+    header["malformed_lines_quarantined"] = malformed
+    header["duplicate_lines_ignored"] = dupes
+
     out_header = root / "MANIFEST_header.json"
     out_header.write_text(json.dumps(header, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"\n✅ Manifeste écrit : MANIFEST_files.jsonl ({len(entries):,} entrées) + {out_header.name}", flush=True)
+    print(consistency_msg, flush=True)
+    if not consistent:
+        print("❌ INCOHÉRENCE DÉTECTÉE — ne pas utiliser ce manifeste pour l'acceptation", flush=True)
+        job.set_progress(1.0, "Incohérence manifeste")
+        sys.exit(1)
     print(json.dumps(header, indent=2, ensure_ascii=False), flush=True)
     job.set_progress(1.0, "Manifeste terminé")
 

@@ -34,6 +34,12 @@ import pandas as pd  # noqa: E402
 
 from src.utils.job_registry import track_job  # noqa: E402
 
+# Console Windows cp1252 : force UTF-8 (emojis ✅/❌ dans les messages) —
+# même pattern que build_jev_dataset.py.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 #: Sous-chaînes identifiant les colonnes dérivées des snapshots joueurs
 #: (rang League-V4 / mastery Champion-Mastery / couverture pré-match).
 #: ``is_ranked_soloq``/``is_ranked_flex`` (flags de file d'attente) n'y
@@ -71,15 +77,25 @@ def compare_parquets(g: pd.DataFrame, s: pd.DataFrame, target_ids: list[str]) ->
     "unexpected_diffs": [(col, n)], "snapshot_diffs": [(col, n)],
     "schema_diffs": {...}}.
     """
-    report: dict = {"ok": True}
+    report: dict = {
+        "ok": True,
+        "population_ok": False,
+        "n_grace": 0,
+        "n_strict": 0,
+        "schema_diffs": {"only_grace": [], "only_strict": []},
+        "unexpected_diffs": [],
+        "snapshot_diffs": [],
+    }
     g = g[g["match_id"].isin(target_ids)].sort_values("game_creation_timestamp").reset_index(drop=True)
     s = s[s["match_id"].isin(target_ids)].sort_values("game_creation_timestamp").reset_index(drop=True)
-
-    # 1. Population et ordre temporel
-    pop_ok = len(g) == len(target_ids) == len(s) and bool((g["match_id"].values == s["match_id"].values).all())
-    report["population_ok"] = pop_ok
     report["n_grace"] = len(g)
     report["n_strict"] = len(s)
+
+    # 1. Population et ordre temporel (toutes les clés du rapport sont déjà
+    #    initialisées : un return précoce ne doit jamais produire de KeyError
+    #    dans main() — revue JEV, exit 1 propre exigé)
+    pop_ok = len(g) == len(target_ids) == len(s) and bool((g["match_id"].values == s["match_id"].values).all())
+    report["population_ok"] = pop_ok
     if not pop_ok:
         report["ok"] = False
         return report

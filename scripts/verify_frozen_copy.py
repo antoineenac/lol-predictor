@@ -2,15 +2,21 @@
 
 Usage: python scripts/verify_frozen_copy.py <frozen_root> <live_raw_dir>
 
-Détecte les copies partielles (fichier capturé pendant son écriture par le
-collecteur) en comparant la TAILLE de chaque fichier figé à son homologue
-live : une taille figée inférieure à la taille live = copie tronquée.
-Les fichiers live absents du figé sont normaux (ajoutés après la copie) et
-simplement comptés. Exit 1 si au moins une taille diffère.
+**HEURISTIQUE UNIQUEMENT** (revue JEV 28/12) : la comparaison de tailles
+(`st_size` frozen vs live) détecte les troncatures probables (copie capturée
+pendant l'écriture par le collecteur), mais ne prouve PAS l'identité du
+contenu (même taille, contenu différent passe) et peut produire des faux
+positifs si le live évolue après une copie valide. L'acceptation repose donc
+sur les contrôles côté figé :
+- lisibilité : les builds parsent tous les JSON/parquets figés — exiger
+  0 warning « illisible ignoré » / « Erreur lecture » dans les 2 logs ;
+- cohérence du manifeste recalculé (`freeze_manifest.py --check`) :
+  lignes == chemins uniques == fichiers réels ;
+- restriction cible exacte (fail-fast du builder).
 
-Complément : après les builds, exiger 0 warning « illisible ignoré » dans
-les logs des deux builds (scan externe) — un fichier figé corrompu y
-apparaîtrait.
+Compteurs : `missing_in_live` = fichiers figés absents du live (anomalie) ;
+`only_in_live` = fichiers live absents du figé (normal : ajouts post-copie
+du collecteur, simplement comptés via les listings).
 """
 
 from __future__ import annotations
@@ -23,46 +29,70 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.utils.job_registry import track_job  # noqa: E402
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 SOURCE_DIRS = ("matches", "players", "players_parquet")
+
+
+def compare_sizes(frozen_root: Path, live_root: Path) -> dict:
+    """Compare les tailles frozen vs live. Retourne un rapport (testable).
+
+    Clés : total_frozen, size_mismatches [(rel, frozen, live)],
+    missing_in_live [rel], only_in_live (count), ok (aucune anomalie).
+    """
+    report = {
+        "total_frozen": 0,
+        "size_mismatches": [],
+        "missing_in_live": [],
+        "only_in_live": 0,
+        "ok": True,
+    }
+    for sub in SOURCE_DIRS:
+        fdir, ldir = frozen_root / sub, live_root / sub
+        if not fdir.is_dir():
+            continue
+        frozen_files = {str(p.relative_to(fdir)): p for p in fdir.rglob("*") if p.is_file()}
+        live_files = {str(p.relative_to(ldir)): p for p in ldir.rglob("*") if p.is_file()} if ldir.is_dir() else {}
+        report["total_frozen"] += len(frozen_files)
+        report["only_in_live"] += len(set(live_files) - set(frozen_files))
+        for rel, p in frozen_files.items():
+            live = live_files.get(rel)
+            if live is None:
+                report["missing_in_live"].append(rel)
+                continue
+            if p.stat().st_size != live.stat().st_size:
+                report["size_mismatches"].append((rel, p.stat().st_size, live.stat().st_size))
+    report["ok"] = not report["size_mismatches"] and not report["missing_in_live"]
+    return report
 
 
 def main() -> int:
     frozen_root, live_root = Path(sys.argv[1]), Path(sys.argv[2])
     with track_job(
         script="data.verify_frozen_copy",
-        objective=f"Intégrité de la copie figée {frozen_root.name} vs live",
+        objective=f"Intégrité (heuristique tailles) de la copie figée {frozen_root.name} vs live",
         launched_by="agent:performance",
     ) as job:
-        ok = True
-        total = 0
-        for sub in SOURCE_DIRS:
-            fdir, ldir = frozen_root / sub, live_root / sub
-            if not fdir.is_dir():
-                continue
-            files = sorted(p for p in fdir.rglob("*") if p.is_file())
-            mismatches = []
-            only_live = 0
-            for i, p in enumerate(files):
-                rel = p.relative_to(fdir)
-                live = ldir / rel
-                total += 1
-                if not live.exists():
-                    only_live += 1  # supprimé du live (rare) — à signaler
-                    mismatches.append((str(rel), "absent du live"))
-                    continue
-                if p.stat().st_size != live.stat().st_size:
-                    mismatches.append((str(rel), f"{p.stat().st_size} vs {live.stat().st_size}"))
-                if (i + 1) % 100000 == 0:
-                    job.set_progress(0.9 * (i + 1) / max(1, len(files)), f"{sub} {i + 1:,}/{len(files):,}")
-            print(f"{sub}: {len(files):,} fichiers figés vérifiés, {len(mismatches)} anomalies", flush=True)
-            for rel, why in mismatches[:10]:
-                print(f"   ❌ {rel}: {why}", flush=True)
-            if mismatches:
-                ok = False
-        print(f"\nTotal vérifié : {total:,} fichiers")
-        print(f"VERDICT : {'✅ COPIE INTÈGRE (tailles identiques au live)' if ok else '❌ COPIE PARTIELLE DÉTECTÉE'}")
-        job.set_progress(1.0, "Terminé" if ok else "Anomalies détectées")
-        return 0 if ok else 1
+        job.set_progress(0.2, "Comparaison des tailles frozen vs live…")
+        report = compare_sizes(frozen_root, live_root)
+
+        print(f"Fichiers figés vérifiés : {report['total_frozen']:,}")
+        print(f"Fichiers uniquement dans le live (ajouts post-copie, normal) : {report['only_in_live']:,}")
+        for rel in report["missing_in_live"][:10]:
+            print(f"   ❌ figé absent du live : {rel}")
+        for rel, fs, ls in report["size_mismatches"][:10]:
+            print(f"   ❌ taille différente : {rel} ({fs} vs {ls})")
+        print(
+            f"\nVERDICT (heuristique tailles) : "
+            f"{'✅ aucune anomalie de taille' if report['ok'] else '❌ anomalies détectées'}"
+        )
+        print("Rappel : ce contrôle est une heuristique — l'acceptation repose sur la")
+        print("lisibilité lors des builds (0 'illisible ignoré'), la cohérence du")
+        print("manifeste (--check) et la restriction cible exacte.")
+        job.set_progress(1.0, "Terminé" if report["ok"] else "Anomalies détectées")
+        return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
