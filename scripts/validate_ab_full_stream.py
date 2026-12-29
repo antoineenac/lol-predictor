@@ -5,7 +5,7 @@ borné) aux **348 988 lignes des DEUX variantes**, en réutilisant les chemins
 déjà testés de ``src/feature_engineering/ab_loader.py`` :
 
 1. Re-hash SHA-256 des artefacts sources contre le manifeste **avant** le run
-   (réutilise ``_verify_source_hashes`` du script échantillon de la session JEV).
+   (helper public tracké ``scripts/ab_validation_common.verify_source_hashes``).
 2. ``load_ab_numeric_split(..., include_mapping=True, max_rows=None)`` :
    streaming JSONL validé (schéma, labels, finitude, contamination), mapping
    sidecar/parquet (timestamps monotones sur l'univers complet y compris la
@@ -23,11 +23,20 @@ déjà testés de ``src/feature_engineering/ab_loader.py`` :
    (seek + readline + json.loads). Seule une ligne de prompt est en mémoire à
    la fois. La validation de schéma de chaque ligne JSONL est déjà assurée par
    le passage ``load_ab_numeric_split`` (même fichier, mêmes lignes).
+4. **Contrôle A/B apparié** : sidecars comparés octet par octet, puis IDs,
+   timestamps et labels comparés ligne à ligne entre ``grace24h`` et ``strict``.
+   Les colonnes de couverture/rang ne sont **volontairement pas** comparées entre
+   variantes : ce sont précisément le traitement A/B (colonnes snapshot-derived,
+   divergence attendue, preuve d'isolation externe).
 
-Le rapport ne porte ``full_dataset_validated=true`` que si **toutes** les lignes
-et **tous** les prompts des deux variantes passent. En mode ``--smoke-rows N``,
-le scope reste ``smoke_only_not_certification`` et ``full_dataset_validated``
-reste ``false``.
+Le rapport ne porte ``full_dataset_validated=true`` que si la conjonction
+complète passe : streaming JSONL **ET** alignement numérique **ET** prompts
+**ET** mapping A/B apparié **ET** hashes sources vérifiés, sur toutes les lignes
+des deux variantes. En mode complet, la vérification SHA est **obligatoire**
+(``--skip-sha-verify`` n'est accepté qu'avec ``--smoke-rows``). En mode
+``--smoke-rows N``, le scope reste ``smoke_only_not_certification`` et
+``full_dataset_validated`` reste ``false``. Un rapport d'échec (erreur + flags
+à ``false``) est écrit dans tous les cas.
 
 **Statut : préparé à la demande de la session JEV, en attente du feu vert
 utilisateur pour les baselines. Ne pas lancer en l'état.**
@@ -51,7 +60,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import numpy as np
 import pyarrow.parquet as pq
 
-from scripts.validate_ab_full_alignment_sample import _verify_source_hashes
+from scripts.ab_validation_common import VARIANTS, verify_source_hashes
 from src.feature_engineering.ab_loader import (
     DEFAULT_DATA_DIR,
     DEFAULT_MANIFEST_PATH,
@@ -75,7 +84,6 @@ TEXT_COLUMNS = [
     "patch_version",
     *[f"{side}_{role}_champion_name" for side in ("blue", "red") for role in ROLES],
 ]
-VARIANTS = ("grace24h", "strict")
 
 
 def _require(condition: bool, message: str) -> None:
@@ -85,7 +93,7 @@ def _require(condition: bool, message: str) -> None:
 
 
 def _first_diff(expected: str, actual: str) -> int:
-    """Index du premier caractère divergent entre deux prompts."""
+    """Index du premier caractère divergent (position en caractères, pas en octets)."""
     for index, (a, b) in enumerate(zip(expected, actual)):
         if a != b:
             return index
@@ -123,7 +131,7 @@ def _verify_prompts_full_stream(
 
     Passe parquet unique par batches de 4096 lignes ; pour chaque ligne cible,
     la ligne JSONL correspondante est relue par seek sur son offset (mémoire
-    bornée : une ligne de prompt à la fois). Lève AbIntegrityError à la premier
+    bornée : une ligne de prompt à la fois). Lève AbIntegrityError à la première
     divergence (prompt, output ou winner), aux doublons ou aux IDs manquants.
     """
     numeric_names = list(manifest["features"]["numeric"])
@@ -184,6 +192,49 @@ def _verify_prompts_full_stream(
     )
 
 
+def _verify_paired_ab(
+    paired: dict[str, dict[str, Any]],
+    sidecar_bytes: dict[str, bytes],
+) -> dict[str, bool]:
+    """Contrôle A/B apparié : sidecars octet par octet, IDs, timestamps, labels.
+
+    Les colonnes de couverture/rang ne sont volontairement pas comparées :
+    ce sont le traitement A/B (divergence attendue entre grace24h et strict).
+
+    Raises:
+        AbIntegrityError: À la première divergence entre les deux variantes.
+    """
+    grace, strict = paired["grace24h"], paired["strict"]
+    checks: dict[str, bool] = {}
+    checks["sidecars_byte_identical"] = (
+        sidecar_bytes["grace24h"] == sidecar_bytes["strict"]
+    )
+    _require(
+        checks["sidecars_byte_identical"],
+        "Contrôle A/B apparié : sidecars grace24h/strict non identiques octet par octet",
+    )
+    for field, label in (
+        ("match_ids", "IDs"),
+        ("timestamps", "timestamps"),
+        ("y", "labels"),
+    ):
+        left, right = grace[field], strict[field]
+        if left is None or right is None:
+            _require(
+                left is None and right is None,
+                f"Contrôle A/B apparié : présence divergente sur {label}",
+            )
+            checks[f"{field}_identical"] = True
+            continue
+        identical = bool(np.array_equal(left, right))
+        checks[f"{field}_identical"] = identical
+        _require(
+            identical,
+            f"Contrôle A/B apparié : {label} divergents entre grace24h et strict",
+        )
+    return checks
+
+
 def run_validation(
     manifest_path: Path,
     data_dir: Path,
@@ -202,6 +253,7 @@ def run_validation(
         smoke_rows: Si fourni, limite chaque variante aux N premières lignes
             (smoke test ; ``full_dataset_validated`` reste False).
         verify_sha256: Vérifie les SHA des artefacts contre le manifeste.
+            **Obligatoire en mode complet** (ValueError sinon).
         rehash_upfront: Re-hash les sources avant le run (défaut : True en mode
             complet avec vérification SHA, False sinon). Si False, les loaders
             vérifient les SHA à la lecture.
@@ -209,21 +261,32 @@ def run_validation(
         registry_dir: Répertoire du registre de jobs (défaut : <projet>/runs).
 
     Returns:
-        Le rapport de certification (aussi écrit dans <registry>/<job_id>_report.json).
+        Le rapport de certification (aussi écrit dans <registry>/<job_id>_report.json,
+        y compris en cas d'échec avec ``ok=false`` et le message d'erreur).
 
     Raises:
+        ValueError: Mode complet sans vérification SHA.
         AbIntegrityError: À la première divergence détectée.
     """
+    full_mode = smoke_rows is None
+    if full_mode and not verify_sha256:
+        raise ValueError(
+            "Le mode complet exige la vérification SHA-256 des sources "
+            "(verify_sha256=True) ; --skip-sha-verify est réservé au smoke test"
+        )
     manifest = load_ab_manifest(manifest_path)
     if rehash_upfront is None:
-        rehash_upfront = verify_sha256 and smoke_rows is None
+        rehash_upfront = verify_sha256 and full_mode
     loader_verify_sha = verify_sha256 and not rehash_upfront
-    full_mode = smoke_rows is None
     row_count = int(manifest["row_count"])
     expected_rows = row_count if full_mode else min(int(smoke_rows), row_count)
+    report_dir = (
+        Path(registry_dir) if registry_dir is not None else PROJECT_ROOT / "runs"
+    )
 
     report: dict[str, Any] = {
         "ok": False,
+        "error": None,
         "scope": (
             "full_dataset_certification"
             if full_mode
@@ -233,6 +296,8 @@ def run_validation(
         "full_jsonl_stream_validated": False,
         "full_numeric_alignment_validated": False,
         "full_prompts_validated": False,
+        "full_ab_mapping_validated": False,
+        "source_hashes_verified": bool(verify_sha256),
         "smoke_rows": smoke_rows,
         "source_sha256_rehashed_upfront": bool(rehash_upfront),
         "source_sha256": {},
@@ -240,6 +305,7 @@ def run_validation(
         "row_count": row_count,
         "split": manifest["split"],
         "variants": {},
+        "pair_checks": None,
         "method_notes": [
             (
                 "Alignement numérique 290 features via le streaming borné testé de "
@@ -247,12 +313,22 @@ def run_validation(
             ),
             (
                 "Prompts réencodés avec format_training_example(include_structured=True) "
-                "depuis le parquet et comparés octet par octet (égalité de chaînes), "
-                "mémoire bornée par offsets de lignes + lectures seek."
+                "depuis le parquet et comparés octet par octet (égalité de chaînes, index "
+                "du premier caractère divergent en cas d'échec), mémoire bornée par "
+                "offsets de lignes + lectures seek."
             ),
             (
                 "Validation de schéma/labels/finitude de chaque ligne JSONL assurée par "
                 "le streaming iter_ab_examples interne à load_ab_numeric_split."
+            ),
+            (
+                "Contrôle A/B apparié : sidecars octet par octet + IDs/timestamps/labels "
+                "ligne à ligne ; les colonnes couverture/rang ne sont PAS comparées entre "
+                "variantes (traitement A/B, divergence attendue)."
+            ),
+            (
+                "full_dataset_validated = full_jsonl_stream AND full_numeric_alignment "
+                "AND full_prompts AND full_ab_mapping AND source_hashes_verified."
             ),
         ],
     }
@@ -261,132 +337,171 @@ def run_validation(
         script="feature_engineering.validate_ab_full_stream",
         objective=(
             "Certification full-stream A/B : alignement 290 features + prompts "
-            "octet par octet sur toutes les lignes des deux variantes"
+            "octet par octet + contrôle apparié sur toutes les lignes des deux variantes"
             if full_mode
             else f"Smoke test full-stream A/B sur {expected_rows} lignes/variante"
         ),
         launched_by=launched_by,
         registry_dir=registry_dir,
     ) as job:
-        if rehash_upfront:
-            job.set_progress(0.05, "Re-hash SHA-256 des artefacts sources")
-            report["source_sha256"] = _verify_source_hashes(manifest, data_dir)
+        report_path = report_dir / f"{job.job_id}_report.json"
+        try:
+            if rehash_upfront:
+                job.set_progress(0.05, "Re-hash SHA-256 des artefacts sources")
+                report["source_sha256"] = verify_source_hashes(manifest, data_dir)
 
-        for index, variant in enumerate(VARIANTS):
-            base = 0.15 + 0.4 * index
-            meta = manifest["variants"][variant]
-            job.set_progress(base, f"Alignement numérique + mapping {variant}")
-            data = load_ab_numeric_split(
-                variant,
-                "all",
-                feature_set="main",
-                dtype=np.float32,
-                manifest_path=manifest_path,
-                data_dir=data_dir,
-                verify_sha256=loader_verify_sha,
-                max_rows=smoke_rows,
-                include_mapping=True,
-            )
-            quality = data.quality
-            _require(
-                data.X.shape == (expected_rows, len(manifest["features"]["main"])),
-                f"Forme X inattendue {variant} : {data.X.shape}",
-            )
-            _require(
-                bool(np.all(np.isfinite(data.X))),
-                f"Matrice X non finie pour {variant}",
-            )
-            _require(
-                bool(quality["mapping_verified"])
-                and bool(quality["coverage_mapping_verified"]),
-                f"Mapping non vérifié pour {variant}",
-            )
-            if full_mode:
+            paired: dict[str, dict[str, Any]] = {}
+            for index, variant in enumerate(VARIANTS):
+                base = 0.15 + 0.4 * index
+                meta = manifest["variants"][variant]
+                job.set_progress(base, f"Alignement numérique + mapping {variant}")
+                data = load_ab_numeric_split(
+                    variant,
+                    "all",
+                    feature_set="main",
+                    dtype=np.float32,
+                    manifest_path=manifest_path,
+                    data_dir=data_dir,
+                    verify_sha256=loader_verify_sha,
+                    max_rows=smoke_rows,
+                    include_mapping=True,
+                )
+                quality = data.quality
                 _require(
-                    bool(quality["full_numeric_alignment_verified"]),
-                    f"Alignement numérique complet non activé pour {variant}",
+                    data.X.shape == (expected_rows, len(manifest["features"]["main"])),
+                    f"Forme X inattendue {variant} : {data.X.shape}",
                 )
                 _require(
-                    bool(quality["reference_counts_verified"]),
-                    f"Comptes de référence non vérifiés pour {variant}",
+                    bool(np.all(np.isfinite(data.X))),
+                    f"Matrice X non finie pour {variant}",
                 )
+                _require(
+                    bool(quality["mapping_verified"])
+                    and bool(quality["coverage_mapping_verified"]),
+                    f"Mapping non vérifié pour {variant}",
+                )
+                if full_mode:
+                    _require(
+                        bool(quality["full_numeric_alignment_verified"]),
+                        f"Alignement numérique complet non activé pour {variant}",
+                    )
+                    _require(
+                        bool(quality["reference_counts_verified"]),
+                        f"Comptes de référence non vérifiés pour {variant}",
+                    )
 
-            train_end = int(manifest["split"]["train"]["end"])
-            timestamps = data.timestamps
-            boundary = None
-            if timestamps is not None and train_end < len(timestamps):
-                boundary = [int(timestamps[train_end - 1]), int(timestamps[train_end])]
-                _require(
-                    boundary[0] <= boundary[1],
-                    f"Frontière train/validation non monotone pour {variant}",
+                train_end = int(manifest["split"]["train"]["end"])
+                timestamps = data.timestamps
+                boundary = None
+                if timestamps is not None and train_end < len(timestamps):
+                    boundary = [
+                        int(timestamps[train_end - 1]),
+                        int(timestamps[train_end]),
+                    ]
+                    _require(
+                        boundary[0] <= boundary[1],
+                        f"Frontière train/validation non monotone pour {variant}",
+                    )
+                y = data.y
+                paired[variant] = {
+                    "match_ids": data.match_ids.copy(),
+                    "timestamps": None if timestamps is None else timestamps.copy(),
+                    "y": y.copy(),
+                }
+                report["variants"][variant] = {
+                    "rows_validated": int(quality["n_rows"]),
+                    "numeric_features_compared_per_row": len(
+                        manifest["features"]["numeric"]
+                    ),
+                    "full_numeric_alignment_verified": bool(
+                        quality["full_numeric_alignment_verified"]
+                    ),
+                    "alignment_scope": quality["alignment_scope"],
+                    "mapping_verified": bool(quality["mapping_verified"]),
+                    "coverage_mapping_verified": bool(
+                        quality["coverage_mapping_verified"]
+                    ),
+                    "reference_counts_verified": bool(
+                        quality["reference_counts_verified"]
+                    ),
+                    "labels_train_blue": int(y[:train_end].sum()),
+                    "labels_validation_blue": int(y[train_end:].sum()),
+                    "boundary_timestamps": boundary,
+                    "first_match_id": str(data.match_ids[0]),
+                    "last_match_id": str(data.match_ids[-1]),
+                    "parquet_rows": int(meta["parquet_rows"]),
+                    "parquet_columns": int(meta["parquet_columns"]),
+                }
+                del data
+
+                job.set_progress(
+                    base + 0.2, f"Réencodage prompts octet par octet {variant}"
                 )
-            y = data.y
-            variant_report = {
-                "rows_validated": int(quality["n_rows"]),
-                "numeric_features_compared_per_row": len(
-                    manifest["features"]["numeric"]
-                ),
-                "full_numeric_alignment_verified": bool(
-                    quality["full_numeric_alignment_verified"]
-                ),
-                "alignment_scope": quality["alignment_scope"],
-                "mapping_verified": bool(quality["mapping_verified"]),
-                "coverage_mapping_verified": bool(quality["coverage_mapping_verified"]),
-                "reference_counts_verified": bool(quality["reference_counts_verified"]),
-                "labels_train_blue": int(y[:train_end].sum()),
-                "labels_validation_blue": int(y[train_end:].sum()),
-                "boundary_timestamps": boundary,
-                "first_match_id": str(data.match_ids[0]),
-                "last_match_id": str(data.match_ids[-1]),
-                "parquet_rows": int(meta["parquet_rows"]),
-                "parquet_columns": int(meta["parquet_columns"]),
-            }
-            del data
+                ids = load_ab_sidecar(
+                    variant,
+                    manifest_path=manifest_path,
+                    data_dir=data_dir,
+                    verify_sha256=loader_verify_sha,
+                )
+                _verify_prompts_full_stream(
+                    variant, meta, manifest, data_dir, ids, expected_rows
+                )
+                report["variants"][variant][
+                    "prompts_reencoded_compared"
+                ] = expected_rows
+                report["variants"][variant][
+                    "prompt_compare_method"
+                ] = "byte_exact_string_equality_include_structured_bounded_memory"
+                report["variants"][variant]["prompt_include_structured"] = True
+                print(
+                    f"{variant}: OK ({expected_rows} lignes x "
+                    f"{len(manifest['features']['numeric'])} features + prompts exacts)",
+                    flush=True,
+                )
 
             job.set_progress(
-                base + 0.2, f"Réencodage prompts octet par octet {variant}"
+                0.95, "Contrôle A/B apparié (sidecars, IDs, timestamps, labels)"
             )
-            ids = load_ab_sidecar(
-                variant,
-                manifest_path=manifest_path,
-                data_dir=data_dir,
-                verify_sha256=loader_verify_sha,
-            )
-            _verify_prompts_full_stream(
-                variant, meta, manifest, data_dir, ids, expected_rows
-            )
-            variant_report["prompts_reencoded_compared"] = expected_rows
-            variant_report["prompt_compare_method"] = (
-                "byte_exact_string_equality_include_structured_bounded_memory"
-            )
-            variant_report["prompt_include_structured"] = True
-            report["variants"][variant] = variant_report
-            print(
-                f"{variant}: OK ({expected_rows} lignes x "
-                f"{len(manifest['features']['numeric'])} features + prompts exacts)",
-                flush=True,
-            )
+            sidecar_bytes = {
+                variant: (
+                    data_dir / manifest["variants"][variant]["sidecar"]
+                ).read_bytes()
+                for variant in VARIANTS
+            }
+            report["pair_checks"] = _verify_paired_ab(paired, sidecar_bytes)
 
-        if full_mode:
-            report["full_jsonl_stream_validated"] = True
-            report["full_numeric_alignment_validated"] = all(
-                report["variants"][v]["full_numeric_alignment_verified"]
-                for v in VARIANTS
+            if full_mode:
+                report["full_jsonl_stream_validated"] = True
+                report["full_numeric_alignment_validated"] = all(
+                    report["variants"][v]["full_numeric_alignment_verified"]
+                    for v in VARIANTS
+                )
+                report["full_prompts_validated"] = True
+                report["full_ab_mapping_validated"] = True
+                report["full_dataset_validated"] = bool(
+                    report["full_jsonl_stream_validated"]
+                    and report["full_numeric_alignment_validated"]
+                    and report["full_prompts_validated"]
+                    and report["full_ab_mapping_validated"]
+                    and report["source_hashes_verified"]
+                )
+            report["ok"] = True
+            report_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
             )
-            report["full_prompts_validated"] = True
-            report["full_dataset_validated"] = bool(
-                report["full_numeric_alignment_validated"]
+            mode_label = "Certification" if full_mode else "Smoke"
+            job.set_progress(1.0, f"{mode_label} OK — {report_path.name}")
+            print(f"REPORT: {report_path}", flush=True)
+        except AbIntegrityError as exc:
+            report["ok"] = False
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            report_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
             )
-        report["ok"] = True
-        report_dir = (
-            Path(registry_dir) if registry_dir is not None else PROJECT_ROOT / "runs"
-        )
-        report_path = report_dir / f"{job.job_id}_report.json"
-        report_path.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        job.set_progress(1.0, f"Certification OK — {report_path.name}")
-        print(f"REPORT: {report_path}", flush=True)
+            print(f"REPORT: {report_path}", flush=True)
+            raise
     return report
 
 
@@ -411,7 +526,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-sha-verify",
         action="store_true",
-        help="Désactive toute vérification SHA (smoke rapide uniquement)",
+        help="Désactive la vérification SHA (smoke test uniquement, avec --smoke-rows)",
     )
     parser.add_argument(
         "--no-rehash-upfront",
@@ -421,6 +536,10 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.smoke_rows is not None and args.smoke_rows <= 0:
         parser.error("--smoke-rows doit être strictement positif")
+    if args.skip_sha_verify and args.smoke_rows is None:
+        parser.error(
+            "--skip-sha-verify n'est accepté qu'avec --smoke-rows (smoke test)"
+        )
     return args
 
 
@@ -440,12 +559,13 @@ def main() -> int:
             launched_by=args.launched_by,
             registry_dir=args.registry_dir,
         )
-    except AbIntegrityError as exc:
+    except (AbIntegrityError, ValueError) as exc:
         print(f"ECHEC CERTIFICATION: {exc}", flush=True)
         return 1
     if report["full_dataset_validated"]:
         print(
-            "VERDICT: FULL DATASET CERTIFIE (2 variantes, toutes lignes, tous prompts)",
+            "VERDICT: FULL DATASET CERTIFIE (2 variantes, toutes lignes, tous prompts, "
+            "controle A/B apparie, hashes verifies)",
             flush=True,
         )
     else:

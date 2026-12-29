@@ -16,10 +16,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from scripts.validate_ab_full_stream import PROJECT_ROOT, run_validation
+from scripts.validate_ab_full_stream import (
+    PROJECT_ROOT,
+    _verify_paired_ab,
+    run_validation,
+)
 from src.feature_engineering.ab_loader import (
     COVERAGE_COLUMNS,
     AbIntegrityError,
@@ -294,6 +299,25 @@ def make_full_stream_pair(tmp_path: Path) -> Path:
     return manifest_path
 
 
+def _refresh_manifest_hashes(
+    manifest_path: Path,
+    data_dir: Path,
+    variants: tuple[str, ...] = ("grace24h", "strict"),
+) -> None:
+    """Recalcule les SHA du manifeste après une altération volontaire (tests)."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for variant in variants:
+        meta = manifest["variants"][variant]
+        meta["jsonl_sha256"] = sha256_file(data_dir / meta["jsonl"])
+        meta["parquet_sha256"] = sha256_file(data_dir / meta["parquet"])
+    manifest["sidecar"]["sha256"] = sha256_file(
+        data_dir / manifest["variants"]["grace24h"]["sidecar"]
+    )
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def test_full_stream_certification_ok(tmp_path: Path) -> None:
     """Certification complète : les deux variantes passent tous les contrôles."""
     manifest_path = make_full_stream_pair(tmp_path)
@@ -310,6 +334,14 @@ def test_full_stream_certification_ok(tmp_path: Path) -> None:
     assert report["full_jsonl_stream_validated"] is True
     assert report["full_numeric_alignment_validated"] is True
     assert report["full_prompts_validated"] is True
+    assert report["full_ab_mapping_validated"] is True
+    assert report["source_hashes_verified"] is True
+    assert report["pair_checks"] == {
+        "sidecars_byte_identical": True,
+        "match_ids_identical": True,
+        "timestamps_identical": True,
+        "y_identical": True,
+    }
     assert report["source_sha256_rehashed_upfront"] is True
     assert set(report["source_sha256"]) == {"grace24h", "strict"}
     for variant in ("grace24h", "strict"):
@@ -336,12 +368,12 @@ def test_prompt_tamper_detected(tmp_path: Path) -> None:
     example["input"] = example["input"] + "X"
     lines[2] = json.dumps(example, ensure_ascii=False)
     jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _refresh_manifest_hashes(manifest_path, tmp_path, ("grace24h",))
     with pytest.raises(AbIntegrityError, match="Prompt réencodé divergent"):
         run_validation(
             manifest_path,
             tmp_path,
-            verify_sha256=False,
-            rehash_upfront=False,
+            verify_sha256=True,
             launched_by="pytest",
             registry_dir=tmp_path,
         )
@@ -354,12 +386,12 @@ def test_numeric_tamper_detected(tmp_path: Path) -> None:
     frame = pd.read_parquet(parquet_path)
     frame.loc[frame["match_id"] == "M1", "blue_top_champion_id"] = 999.0
     frame.to_parquet(parquet_path, index=False)
+    _refresh_manifest_hashes(manifest_path, tmp_path, ("strict",))
     with pytest.raises(AbIntegrityError, match="divergent"):
         run_validation(
             manifest_path,
             tmp_path,
-            verify_sha256=False,
-            rehash_upfront=False,
+            verify_sha256=True,
             launched_by="pytest",
             registry_dir=tmp_path,
         )
@@ -377,12 +409,12 @@ def test_missing_parquet_row_detected(tmp_path: Path) -> None:
     manifest_path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    _refresh_manifest_hashes(manifest_path, tmp_path, ("grace24h",))
     with pytest.raises(AbIntegrityError, match="manquants"):
         run_validation(
             manifest_path,
             tmp_path,
-            verify_sha256=False,
-            rehash_upfront=False,
+            verify_sha256=True,
             launched_by="pytest",
             registry_dir=tmp_path,
         )
@@ -405,6 +437,9 @@ def test_smoke_mode_never_certifies(tmp_path: Path) -> None:
     assert report["full_jsonl_stream_validated"] is False
     assert report["full_numeric_alignment_validated"] is False
     assert report["full_prompts_validated"] is False
+    assert report["full_ab_mapping_validated"] is False
+    assert report["source_hashes_verified"] is False
+    assert report["pair_checks"]["sidecars_byte_identical"] is True
     for variant in ("grace24h", "strict"):
         assert report["variants"][variant]["rows_validated"] == 3
         assert report["variants"][variant]["prompts_reencoded_compared"] == 3
@@ -441,3 +476,166 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert "SMOKE OK" in result.stdout
     assert "PAS UNE CERTIFICATION FULL DATASET" in result.stdout
+
+
+def test_full_mode_requires_sha_verification(tmp_path: Path) -> None:
+    """Le mode complet refuse de tourner sans vérification SHA."""
+    manifest_path = make_full_stream_pair(tmp_path)
+    with pytest.raises(ValueError, match="exige la vérification SHA"):
+        run_validation(
+            manifest_path,
+            tmp_path,
+            verify_sha256=False,
+            launched_by="pytest",
+            registry_dir=tmp_path,
+        )
+
+
+def test_cli_rejects_skip_sha_verify_in_full_mode(tmp_path: Path) -> None:
+    """--skip-sha-verify est refusé en mode complet (parseur CLI)."""
+    manifest_path = make_full_stream_pair(tmp_path)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "validate_ab_full_stream.py"),
+            "--manifest",
+            str(manifest_path),
+            "--data-dir",
+            str(tmp_path),
+            "--skip-sha-verify",
+            "--registry-dir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=PROJECT_ROOT,
+    )
+    assert result.returncode == 2
+    assert "smoke" in result.stderr.lower()
+
+
+def test_paired_timestamps_shift_detected(tmp_path: Path) -> None:
+    """Contre-exemple JEV : des timestamps strict décalés de +1000 doivent échouer."""
+    manifest_path = make_full_stream_pair(tmp_path)
+    parquet_path = tmp_path / "strict.parquet"
+    frame = pd.read_parquet(parquet_path)
+    frame["game_creation_timestamp"] = frame["game_creation_timestamp"] + 1000
+    frame.to_parquet(parquet_path, index=False)
+    _refresh_manifest_hashes(manifest_path, tmp_path, ("strict",))
+    with pytest.raises(AbIntegrityError, match="timestamps divergents"):
+        run_validation(
+            manifest_path,
+            tmp_path,
+            verify_sha256=True,
+            launched_by="pytest",
+            registry_dir=tmp_path,
+        )
+
+
+def _paired_fixture() -> tuple[dict, dict]:
+    arrays = {
+        "match_ids": np.array(["M0", "M1", "M2"]),
+        "timestamps": np.array([1000, 2000, 3000]),
+        "y": np.array([1, 0, 1], dtype=np.int8),
+    }
+    paired = {
+        "grace24h": {key: value.copy() for key, value in arrays.items()},
+        "strict": {key: value.copy() for key, value in arrays.items()},
+    }
+    sidecars = {"grace24h": b"M0\nM1\nM2\n", "strict": b"M0\nM1\nM2\n"}
+    return paired, sidecars
+
+
+def test_paired_ab_ok() -> None:
+    paired, sidecars = _paired_fixture()
+    checks = _verify_paired_ab(paired, sidecars)
+    assert checks == {
+        "sidecars_byte_identical": True,
+        "match_ids_identical": True,
+        "timestamps_identical": True,
+        "y_identical": True,
+    }
+
+
+def test_paired_ab_sidecar_mismatch() -> None:
+    paired, sidecars = _paired_fixture()
+    sidecars["strict"] = b"M0\nM1\nM3\n"
+    with pytest.raises(AbIntegrityError, match="sidecars"):
+        _verify_paired_ab(paired, sidecars)
+
+
+def test_paired_ab_timestamps_mismatch() -> None:
+    paired, sidecars = _paired_fixture()
+    paired["strict"]["timestamps"] = paired["strict"]["timestamps"] + 1000
+    with pytest.raises(AbIntegrityError, match="timestamps divergents"):
+        _verify_paired_ab(paired, sidecars)
+
+
+def test_paired_ab_labels_mismatch() -> None:
+    paired, sidecars = _paired_fixture()
+    paired["strict"]["y"] = np.array([0, 0, 1], dtype=np.int8)
+    with pytest.raises(AbIntegrityError, match="labels divergents"):
+        _verify_paired_ab(paired, sidecars)
+
+
+def test_paired_ab_ids_mismatch() -> None:
+    paired, sidecars = _paired_fixture()
+    paired["strict"]["match_ids"] = np.array(["M0", "M1", "M9"])
+    with pytest.raises(AbIntegrityError, match="IDs divergents"):
+        _verify_paired_ab(paired, sidecars)
+
+
+def test_failure_report_written(tmp_path: Path) -> None:
+    """Un échec écrit un rapport avec ok=false, l'erreur et les flags à false."""
+    manifest_path = make_full_stream_pair(tmp_path)
+    jsonl_path = tmp_path / "grace24h.jsonl"
+    lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    example = json.loads(lines[2])
+    example["input"] = example["input"] + "X"
+    lines[2] = json.dumps(example, ensure_ascii=False)
+    jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _refresh_manifest_hashes(manifest_path, tmp_path, ("grace24h",))
+    with pytest.raises(AbIntegrityError):
+        run_validation(
+            manifest_path,
+            tmp_path,
+            verify_sha256=True,
+            launched_by="pytest",
+            registry_dir=tmp_path,
+        )
+    reports = list(tmp_path.glob("*_report.json"))
+    assert len(reports) == 1
+    report = json.loads(reports[0].read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert "Prompt réencodé divergent" in report["error"]
+    assert report["full_dataset_validated"] is False
+    assert report["full_prompts_validated"] is False
+    assert report["full_ab_mapping_validated"] is False
+
+
+def test_dependencies_tracked_in_git() -> None:
+    """Toutes les dépendances du script sont trackées (archive propre importable)."""
+    dependencies = [
+        "scripts/validate_ab_full_stream.py",
+        "scripts/ab_validation_common.py",
+        "src/feature_engineering/ab_loader.py",
+        "src/feature_engineering/encoder.py",
+        "src/utils/job_registry.py",
+        "configs/jev_ab_20261229.json",
+    ]
+    for relative in dependencies:
+        result = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", relative],
+            capture_output=True,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=PROJECT_ROOT,
+        )
+        assert result.returncode == 0, f"Dépendance non trackée dans git : {relative}"
