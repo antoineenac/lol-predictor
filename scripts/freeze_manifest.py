@@ -45,32 +45,70 @@ def git(*args: str) -> str:
 
 
 def main() -> None:
+    from src.utils.job_registry import track_job
+
     root = Path(sys.argv[1])
     assert root.is_dir(), f"{root} introuvable"
 
-    entries = []
-    for sub in SOURCE_DIRS:
-        d = root / sub
-        if not d.is_dir():
-            print(f"WARNING: {d} absent", flush=True)
-            continue
-        files = sorted(p for p in d.rglob("*") if p.is_file())
-        print(f"{sub}: {len(files):,} fichiers…", flush=True)
-        for i, p in enumerate(files):
-            entries.append(
-                {
-                    "path": str(p.relative_to(root)).replace("\\", "/"),
-                    "size": p.stat().st_size,
-                    "sha256": sha256_file(p),
-                }
-            )
-            if (i + 1) % 50000 == 0:
-                print(f"  {sub}: {i + 1:,}/{len(files):,} hashés", flush=True)
+    with track_job(
+        script="data.freeze_manifest",
+        objective=f"Manifeste SHA-256 de l'univers figé {root.name}",
+        launched_by="agent:performance",
+    ) as job:
+        _run(root, job)
 
-    # Empreinte unique de l'univers : sha256 des sha256 triés par path
+
+def _run(root: Path, job) -> None:
+    out_jsonl = root / "MANIFEST_files.jsonl"
+
+    # Reprise sur incident : recharge les entrées déjà hashées (écriture
+    # incrémentale — un crash ne perd que les dernières lignes non flushées).
+    done: dict[str, dict] = {}
+    if out_jsonl.exists():
+        with open(out_jsonl, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    e = json.loads(line)
+                    done[e["path"]] = e
+        print(f"Reprise : {len(done):,} fichiers déjà hashés", flush=True)
+
+    entries: list[dict] = list(done.values())
+    out_f = open(out_jsonl, "a", encoding="utf-8")
+    try:
+        for sub in SOURCE_DIRS:
+            d = root / sub
+            if not d.is_dir():
+                print(f"WARNING: {d} absent", flush=True)
+                continue
+            files = sorted(p for p in d.rglob("*") if p.is_file())
+            print(f"{sub}: {len(files):,} fichiers…", flush=True)
+            n_new = 0
+            for i, p in enumerate(files):
+                rel = str(p.relative_to(root)).replace("\\", "/")
+                if rel in done:
+                    continue
+                e = {"path": rel, "size": p.stat().st_size, "sha256": sha256_file(p)}
+                out_f.write(json.dumps(e) + "\n")
+                entries.append(e)
+                n_new += 1
+                if n_new % 500 == 0:
+                    out_f.flush()
+                if (i + 1) % 50000 == 0:
+                    out_f.flush()
+                    print(f"  {sub}: {i + 1:,}/{len(files):,} parcourus ({n_new:,} nouveaux)", flush=True)
+                    job.set_progress(
+                        0.1 + 0.8 * len(entries) / 420000,
+                        f"Hash {sub} {i + 1:,}/{len(files):,}",
+                    )
+    finally:
+        out_f.close()
+
+    # Empreinte unique de l'univers : sha256 de « path|size|sha256 » triés par
+    # path (revue JEV : inclure path + taille, pas seulement les sha triés).
     universe = hashlib.sha256()
     for e in sorted(entries, key=lambda e: e["path"]):
-        universe.update(e["sha256"].encode())
+        universe.update(f"{e['path']}|{e['size']}|{e['sha256']}\n".encode())
     universe_sha = universe.hexdigest()
 
     # Empreinte du code (sources feature engineering + builder)
@@ -97,15 +135,13 @@ def main() -> None:
         ).hexdigest(),
     }
 
-    out_jsonl = root / "MANIFEST_files.jsonl"
-    with open(out_jsonl, "w", encoding="utf-8") as f:
-        for e in entries:
-            f.write(json.dumps(e) + "\n")
+    # Le JSONL est déjà écrit incrémentalement ci-dessus — on ne le réécrit pas.
     out_header = root / "MANIFEST_header.json"
     out_header.write_text(json.dumps(header, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print(f"\n✅ Manifeste écrit : {out_jsonl.name} + {out_header.name}", flush=True)
+    print(f"\n✅ Manifeste écrit : MANIFEST_files.jsonl ({len(entries):,} entrées) + {out_header.name}", flush=True)
     print(json.dumps(header, indent=2, ensure_ascii=False), flush=True)
+    job.set_progress(1.0, "Manifeste terminé")
 
 
 if __name__ == "__main__":
