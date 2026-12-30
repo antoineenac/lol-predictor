@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -12,6 +14,8 @@ import pytest
 from scripts.build_dataset_24h import (
     _parse_mode_since,
     _read_game_creation_ms,
+    parse_args,
+    resolve_outputs,
     scan_candidates,
     select_sidecar_rows,
 )
@@ -113,3 +117,42 @@ def test_select_sidecar_rows_context_filter() -> None:
     candidates = {"M1", "M2", "M5"}
     out = select_sidecar_rows(df, candidates, complete_contexts)
     assert out["match_id"].tolist() == ["M5", "M1"]
+
+
+def _ns(**kw: object) -> argparse.Namespace:
+    base = {"suffix": None, "output_name": None, "strict_snapshots": False}
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_resolve_outputs_grace_defaults() -> None:
+    suffix, name, grace = resolve_outputs(_ns(), "20261229")
+    assert suffix == "_24h"
+    assert name == "jev_dataset_24h_20261229.jsonl"
+    assert grace == 24.0
+
+
+def test_resolve_outputs_strict_defaults() -> None:
+    suffix, name, grace = resolve_outputs(_ns(strict_snapshots=True), "20261229")
+    assert suffix == "_24h_strict"
+    assert name == "jev_dataset_24h_strict_20261229.jsonl"
+    assert grace is None
+
+
+def test_resolve_outputs_explicit_overrides() -> None:
+    suffix, name, grace = resolve_outputs(
+        _ns(suffix="_x", output_name="out.jsonl", strict_snapshots=True), "20261229"
+    )
+    assert suffix == "_x"
+    assert name == "out.jsonl"
+    assert grace is None
+
+
+def test_parse_args_strict_and_sidecar(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sys, "argv", ["prog", "--strict-snapshots", "--sidecar-path", "s.txt"]
+    )
+    args = parse_args()
+    assert args.strict_snapshots is True
+    assert str(args.sidecar_path) == "s.txt"
+    assert args.suffix is None  # résolu ensuite selon la variante (resolve_outputs)

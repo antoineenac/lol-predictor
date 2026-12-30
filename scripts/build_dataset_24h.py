@@ -15,22 +15,31 @@ Population **accumulative** : chaque rebuild re-scanne les nouveaux fichiers
 (cache incrémental) et régénère le sidecar — le dataset « se complète au fur
 et à mesure » au fil de la collecte.
 
+Variantes (paire A/B appariée, méthodologie figée du projet) :
+- défaut : **grâce 24 h** (pre_match + snapshot fetché jusqu'à 24 h après la
+  FIN du match ; fuite LP ±20-30 acceptée) — suffixe ``_24h`` ;
+- ``--strict-snapshots`` : **strict pré-début** (zéro fuite LP) — suffixe
+  ``_24h_strict``. Pour garantir l'appariement, passer
+  ``--sidecar-path <sidecar de la variante grâce>`` : le sidecar n'est pas
+  régénéré et l'export est restreint à EXACTEMENT la même population.
+  Workflow de rebuild apparié : build grâce (régénère le sidecar à jour),
+  puis build strict avec ``--sidecar-path`` pointant sur ce sidecar.
+
 Étapes (dans un seul job tracké) :
-1. Pipeline de features sur ``data/raw`` live (suffixe ``_24h``) — sauté si
-   ``--skip-pipeline`` (réexport depuis le parquet existant).
+1. Pipeline de features sur ``data/raw`` live (suffixe de la variante) — sauté
+   si ``--skip-pipeline`` (réexport depuis le parquet existant).
 2. Sidecar = population filtrée du parquet (mêmes filtres que
    ``build_jev_dataset`` : soloQ 420, rôles complets 5/5, contextes complets
-   10/10) ∩ candidats mode-24h, triée temporellement.
+   10/10) ∩ candidats mode-24h, triée temporellement — sauf si
+   ``--sidecar-path`` est fourni (réutilisation pour appariement).
 3. Export via ``build_jev_dataset(skip_pipeline=True, restrict_to_match_ids=…)``
    — l'alignement JSONL/sidecar est garanti par construction par le builder
    (même boucle d'export), et le restrict fail-fast vérifie les comptes.
 
-Rebuild périodique (ex. quotidien) = relancer ce script : le pipeline
-recompute tout (pas d'incrémental dans run_pipeline), le scan des candidats
-est incrémental (cache), l'export est restreint au sidecar à jour.
-
 Usage :
     python scripts/build_dataset_24h.py --launched-by "agent:performance"
+    python scripts/build_dataset_24h.py --strict-snapshots \
+        --sidecar-path data/processed/jev_dataset_24h_20261229.restrict.match_ids.txt
     python scripts/build_dataset_24h.py --skip-pipeline   # réexport seul
 """
 
@@ -55,11 +64,7 @@ from scripts.build_jev_dataset import (
     filter_complete_roles,
 )
 from src.feature_engineering.context_io import load_player_contexts
-from src.feature_engineering.pipeline import (
-    DATA_PROCESSED,
-    DATA_RAW,
-    run_pipeline,
-)
+from src.feature_engineering.pipeline import DATA_PROCESSED, DATA_RAW, run_pipeline
 from src.utils.job_registry import track_job
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -68,11 +73,32 @@ if hasattr(sys.stdout, "reconfigure"):
 
 RE_GAMECREATION = re.compile(r'"gameCreation":\s*(\d+)')
 PREFIX_BYTES = 8192  # gameCreation est en tête de « info » dans le JSON Riot
+GRACE_HOURS_DEFAULT = 24.0
 
 
 def _parse_mode_since(value: str) -> float:
     """Convertit « AAAA-MM-JJ » (heure locale) en timestamp epoch."""
     return datetime.strptime(value, "%Y-%m-%d").timestamp()
+
+
+def resolve_outputs(
+    args: argparse.Namespace, today: str
+) -> tuple[str, str, float | None]:
+    """Résout (suffixe parquet, nom de sortie, grâce heures) selon la variante.
+
+    Défauts : grâce 24 h → suffixe ``_24h``, sortie ``jev_dataset_24h_<date>.jsonl`` ;
+    strict → suffixe ``_24h_strict``, sortie ``jev_dataset_24h_strict_<date>.jsonl``,
+    grâce ``None`` (pré-début strict). Les options explicites priment.
+    """
+    strict = bool(getattr(args, "strict_snapshots", False))
+    suffix = args.suffix or ("_24h_strict" if strict else "_24h")
+    if args.output_name:
+        output_name = args.output_name
+    else:
+        stem = "jev_dataset_24h_strict" if strict else "jev_dataset_24h"
+        output_name = f"{stem}_{today}.jsonl"
+    grace_hours = None if strict else GRACE_HOURS_DEFAULT
+    return suffix, output_name, grace_hours
 
 
 def _read_game_creation_ms(path: Path) -> int | None:
@@ -178,13 +204,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-pipeline",
         action="store_true",
-        help="Réexport depuis le parquet _24h existant",
+        help="Réexport depuis le parquet de la variante",
     )
     parser.add_argument(
-        "--output-name", type=str, default=None, help="Nom du JSONL de sortie"
+        "--output-name",
+        type=str,
+        default=None,
+        help="Nom du JSONL de sortie (défaut selon variante)",
     )
     parser.add_argument(
-        "--suffix", type=str, default="_24h", help="Suffixe des parquets pipeline"
+        "--suffix",
+        type=str,
+        default=None,
+        help="Suffixe des parquets (défaut : _24h ou _24h_strict)",
     )
     parser.add_argument(
         "--age-max-hours",
@@ -199,6 +231,17 @@ def parse_args() -> argparse.Namespace:
         help="Début de l'ère mode 24h (AAAA-MM-JJ)",
     )
     parser.add_argument("--raw-dir", type=Path, default=DATA_RAW)
+    parser.add_argument(
+        "--strict-snapshots",
+        action="store_true",
+        help="Variante strict pré-début (zéro fuite LP) : suffixe _24h_strict, grâce None",
+    )
+    parser.add_argument(
+        "--sidecar-path",
+        type=Path,
+        default=None,
+        help="Réutilise ce sidecar comme restriction (appariement A/B) au lieu de le régénérer",
+    )
     parser.add_argument("--launched-by", type=str, default="agent:performance")
     return parser.parse_args()
 
@@ -207,31 +250,37 @@ def main() -> int:
     args = parse_args()
     mode_since_ts = _parse_mode_since(args.mode_since)
     today = datetime.now().strftime("%Y%m%d")
-    output_name = args.output_name or f"jev_dataset_24h_{today}.jsonl"
-    parquet_path = DATA_PROCESSED / f"match_features_full{args.suffix}.parquet"
+    suffix, output_name, grace_hours = resolve_outputs(args, today)
+    strict = grace_hours is None
+    parquet_path = DATA_PROCESSED / f"match_features_full{suffix}.parquet"
     cache_path = DATA_PROCESSED / "jev_24h_scan_cache.tsv"
-    sidecar_path = DATA_PROCESSED / f"{Path(output_name).stem}.restrict.match_ids.txt"
+    variant_label = (
+        "strict pré-début (zéro fuite LP)"
+        if strict
+        else "grâce 24 h (LP ±20-30 acceptée)"
+    )
 
     try:
         with track_job(
             script="feature_engineering.build_dataset_24h",
             objective=(
-                f"Dataset JEV mode 24h : pipeline suffixe {args.suffix} + sidecar "
-                f"(ère {args.mode_since}, âge≤{args.age_max_hours}h) + export restreint"
+                f"Dataset JEV mode 24h [{variant_label}] : pipeline suffixe {suffix} + "
+                f"sidecar (ère {args.mode_since}, âge≤{args.age_max_hours}h) + export restreint"
+                + (" (sidecar apparié réutilisé)" if args.sidecar_path else "")
             ),
             launched_by=args.launched_by,
         ) as job:
             # 1. Pipeline de features sur le raw live (long).
             if not args.skip_pipeline:
                 job.set_progress(
-                    0.05, "Pipeline de features sur data/raw (suffixe _24h)…"
+                    0.05, f"Pipeline de features sur data/raw (suffixe {suffix})…"
                 )
                 run_pipeline(
                     raw_dir=args.raw_dir,
                     output_dir=DATA_PROCESSED,
                     snapshot_policy="pre_match",
-                    snapshot_grace_hours=24.0,
-                    output_suffix=args.suffix,
+                    snapshot_grace_hours=grace_hours,
+                    output_suffix=suffix,
                     progress_callback=lambda p, m: job.set_progress(0.05 + p * 0.6, m),
                 )
             else:
@@ -239,22 +288,44 @@ def main() -> int:
                     0.65, "Pipeline sauté — réexport depuis le parquet existant"
                 )
 
-            # 2. Candidats mode-24h (scan incrémental avec cache).
-            job.set_progress(0.70, "Scan des candidats mode 24h…")
-            candidates = scan_candidates(
-                args.raw_dir / "matches", mode_since_ts, args.age_max_hours, cache_path
-            )
-
-            # 3. Sidecar = parquet filtré ∩ candidats, tri temporel.
-            job.set_progress(
-                0.80, "Construction du sidecar (filtres qualité ∩ candidats)…"
-            )
-            n_sidecar = build_sidecar(
-                parquet_path, candidates, args.raw_dir, sidecar_path
-            )
-            print(
-                f"sidecar : {n_sidecar:,} match_ids → {sidecar_path.name}", flush=True
-            )
+            # 2./3. Sidecar : réutilisé (appariement) ou régénéré (scan + filtres).
+            if args.sidecar_path is not None:
+                sidecar_path = args.sidecar_path
+                if not sidecar_path.exists():
+                    raise FileNotFoundError(
+                        f"sidecar apparié introuvable : {sidecar_path}"
+                    )
+                with open(sidecar_path, encoding="utf-8") as f:
+                    n_sidecar = sum(1 for _ in f)
+                job.set_progress(
+                    0.80, f"Sidecar apparié réutilisé : {sidecar_path.name}"
+                )
+                print(
+                    f"sidecar apparié réutilisé : {n_sidecar:,} match_ids → {sidecar_path.name}",
+                    flush=True,
+                )
+            else:
+                job.set_progress(0.70, "Scan des candidats mode 24h…")
+                candidates = scan_candidates(
+                    args.raw_dir / "matches",
+                    mode_since_ts,
+                    args.age_max_hours,
+                    cache_path,
+                )
+                job.set_progress(
+                    0.80, "Construction du sidecar (filtres qualité ∩ candidats)…"
+                )
+                generated = (
+                    DATA_PROCESSED / f"{Path(output_name).stem}.restrict.match_ids.txt"
+                )
+                n_sidecar = build_sidecar(
+                    parquet_path, candidates, args.raw_dir, generated
+                )
+                sidecar_path = generated
+                print(
+                    f"sidecar : {n_sidecar:,} match_ids → {sidecar_path.name}",
+                    flush=True,
+                )
             if n_sidecar == 0:
                 raise ValueError("sidecar vide — build avorté")
 
@@ -264,8 +335,8 @@ def main() -> int:
                 skip_pipeline=True,
                 output_name=output_name,
                 job=job,
-                snapshot_grace_hours=24.0,
-                parquet_suffix=args.suffix,
+                snapshot_grace_hours=grace_hours,
+                parquet_suffix=suffix,
                 restrict_to_match_ids=str(sidecar_path),
                 raw_dir=args.raw_dir,
             )
