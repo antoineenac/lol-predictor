@@ -1,4 +1,4 @@
-"""Génère le manifeste A/B-compatible du pair dataset 24 h (révision 2).
+"""Génère le manifeste A/B-compatible du pair dataset 24 h (révision courante).
 
 Le pair 24 h contient deux variantes sur exactement les mêmes ``match_id`` :
 ``grace24h`` (développement, fuite LP ±20-30 acceptée) et ``strict``
@@ -144,14 +144,14 @@ def build_manifest() -> dict:
 
     manifest = {
         "manifest_version": 1,
-        "revision": 2,
+        "revision": 3,
         "dataset_id": "jev_24h_20261229",
         "description": (
             "Pair 24h soloQ (queue 420) : memes 51 969 match_id dans les deux variantes, "
             "collectes en mode --max-match-age-hours 24 (matchs joues il y a <= 24 h au moment "
-            "de la collecte, ere >= 2026-12-27). grace24h = developpement (fuite LP +/-20-30 "
-            "acceptee) ; strict = confirmation (snapshots strictement pre-match). Sidecars "
-            "byte-identiques (meme SHA-256)."
+            "de la collecte, ere >= 2026-12-27). grace24h = developpement (grâce 24 h "
+            "apres la FIN du match, fuite LP +/-20-30 acceptee) ; strict = confirmation "
+            "(snapshots strictement pre-debut). Sidecars byte-identiques (meme SHA-256)."
         ),
         "revision_history": [
             {
@@ -168,6 +168,15 @@ def build_manifest() -> dict:
                     "Manifeste A/B-compatible : toutes les cles requises, bornes EXCLUSIVES "
                     "(train [0,44174), validation [44174,51969)), deux variantes grace24h+strict, "
                     "blue/red par split, coverage_reference des deux variantes."
+                ),
+            },
+            {
+                "revision": 3,
+                "note": (
+                    "Correction de vocabulaire (revue JEV) : la grâce 24 h court après la FIN "
+                    "du match (seuil = début + durée + 24 h, post_match_grace_ms), pas après "
+                    "le début — accepted_leakage et description corrigés. Aucun changement "
+                    "d'artefacts, de split ou de références."
                 ),
             },
         ],
@@ -214,9 +223,11 @@ def build_manifest() -> dict:
                 "snapshot_policy": "pre_match_plus_24h_grace",
                 "usage": "development",
                 "accepted_leakage": (
-                    "Snapshots joueurs jusqu'a 24 h apres le debut du match : fuite LP +/-20-30 "
-                    "explicitement acceptee pour le developpement. Ne jamais presenter cette "
-                    "variante comme strict pre-match."
+                    "Snapshots joueurs fetches jusqu'a 24 h apres la FIN du match "
+                    "(seuil = debut + duree + 24 h, cf. temporal_contexts.py "
+                    "post_match_grace_ms) : fuite LP +/-20-30 explicitement acceptee "
+                    "pour le developpement. Ne jamais presenter cette variante comme "
+                    "strict pre-match."
                 ),
             },
             "strict": {
@@ -342,7 +353,7 @@ def main() -> int:
     MANIFEST.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"manifeste v2 ecrit : {MANIFEST}")
+    print(f"manifeste revision {manifest['revision']} ecrit : {MANIFEST}")
     print(f"MANIFEST_SHA256={sha256_file(MANIFEST)}")
     load_ab_manifest(MANIFEST)
     print("load_ab_manifest: OK")

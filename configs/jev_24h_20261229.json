@@ -1,8 +1,8 @@
 {
   "manifest_version": 1,
-  "revision": 2,
+  "revision": 3,
   "dataset_id": "jev_24h_20261229",
-  "description": "Pair 24h soloQ (queue 420) : memes 51 969 match_id dans les deux variantes, collectes en mode --max-match-age-hours 24 (matchs joues il y a <= 24 h au moment de la collecte, ere >= 2026-12-27). grace24h = developpement (fuite LP +/-20-30 acceptee) ; strict = confirmation (snapshots strictement pre-match). Sidecars byte-identiques (meme SHA-256).",
+  "description": "Pair 24h soloQ (queue 420) : memes 51 969 match_id dans les deux variantes, collectes en mode --max-match-age-hours 24 (matchs joues il y a <= 24 h au moment de la collecte, ere >= 2026-12-27). grace24h = developpement (grâce 24 h apres la FIN du match, fuite LP +/-20-30 acceptee) ; strict = confirmation (snapshots strictement pre-debut). Sidecars byte-identiques (meme SHA-256).",
   "revision_history": [
     {
       "revision": 1,
@@ -12,6 +12,10 @@
     {
       "revision": 2,
       "note": "Manifeste A/B-compatible : toutes les cles requises, bornes EXCLUSIVES (train [0,44174), validation [44174,51969)), deux variantes grace24h+strict, blue/red par split, coverage_reference des deux variantes."
+    },
+    {
+      "revision": 3,
+      "note": "Correction de vocabulaire (revue JEV) : la grâce 24 h court après la FIN du match (seuil = début + durée + 24 h, post_match_grace_ms), pas après le début — accepted_leakage et description corrigés. Aucun changement d'artefacts, de split ou de références."
     }
   ],
   "row_count": 51969,
@@ -707,7 +711,7 @@
       "parquet_columns": 310,
       "snapshot_policy": "pre_match_plus_24h_grace",
       "usage": "development",
-      "accepted_leakage": "Snapshots joueurs jusqu'a 24 h apres le debut du match : fuite LP +/-20-30 explicitement acceptee pour le developpement. Ne jamais presenter cette variante comme strict pre-match."
+      "accepted_leakage": "Snapshots joueurs fetches jusqu'a 24 h apres la FIN du match (seuil = debut + duree + 24 h, cf. temporal_contexts.py post_match_grace_ms) : fuite LP +/-20-30 explicitement acceptee pour le developpement. Ne jamais presenter cette variante comme strict pre-match."
     },
     "strict": {
       "jsonl": "jev_dataset_24h_strict_20261230.jsonl",
@@ -770,7 +774,7 @@
     "diff_rank_score_mean"
   ],
   "provenance": {
-    "manifest_generated_at_utc": "2026-12-30T13:13:45.345375+00:00",
+    "manifest_generated_at_utc": "2026-12-30T13:24:11.133389+00:00",
     "population": "Matchs soloQ collectes en mode 24 h glissant (ere mtime >= 2026-12-27, age a la collecte <= 26 h), periode de jeu 2026-12-27T15:34:54Z -> 2026-12-29T19:44:30Z, patch unique 16.24, 14 regions.",
     "pairing": "Sidecars grace/strict byte-identiques (cmp exit 0 + SHA-256 identique) ; restrict fail-fast 51969/427611 exact au build strict.",
     "grace_build": {

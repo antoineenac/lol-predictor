@@ -48,6 +48,30 @@ def test_committed_manifest_satisfies_ab_loader_contract() -> None:
     assert manifest["sidecar"]["unique_ids"] == manifest["row_count"]
 
 
+def test_manifeste_grace_documentee_apres_la_fin_du_match() -> None:
+    """Verrou revue JEV : la grâce 24 h court après la FIN du match, pas le début.
+
+    Sémantique du code : ``temporal_contexts.py`` calcule le seuil comme
+    ``debut + duree + post_match_grace_ms`` (``pipeline.py`` docstring
+    « Grâce optionnelle APRÈS la fin du match »). Le manifeste doit le refleter.
+    """
+    manifest = load_ab_manifest(COMMITTED_MANIFEST)
+    grace = manifest["variants"]["grace24h"]["accepted_leakage"].lower()
+    strict = manifest["variants"]["strict"]["accepted_leakage"].lower()
+    assert (
+        "fin du match" in grace
+    ), "la grâce doit être documentée après la FIN du match"
+    assert (
+        "apres le debut du match" not in grace
+        and "après le début du match" not in grace
+    )
+    assert (
+        "debut" in strict or "début" in strict
+    ), "le strict doit rester documenté pré-début"
+    description = manifest["description"].lower()
+    assert "fin du match" in description
+
+
 def _fake_manifest() -> dict:
     return {
         "dataset_id": "fake",
