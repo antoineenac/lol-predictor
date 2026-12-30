@@ -1,8 +1,8 @@
 {
   "manifest_version": 1,
-  "revision": 3,
+  "revision": 4,
   "dataset_id": "jev_24h_20261229",
-  "description": "Pair 24h soloQ (queue 420) : memes 51 969 match_id dans les deux variantes, collectes en mode --max-match-age-hours 24 (matchs joues il y a <= 24 h au moment de la collecte, ere >= 2026-12-27). grace24h = developpement (grâce 24 h apres la FIN du match, fuite LP +/-20-30 acceptee) ; strict = confirmation (snapshots strictement pre-debut). Sidecars byte-identiques (meme SHA-256).",
+  "description": "Pair 24h soloQ (queue 420) : memes 51 969 match_id dans les deux variantes, collectes en mode --max-match-age-hours 24 (matchs joues il y a <= 24 h au moment de la collecte, ere >= 2026-12-27). grace24h = developpement (grâce 24 h apres la FIN du match, fuite LP +/-20-30 acceptee) ; strict = confirmation (snapshots strictement pre-debut). Sidecars byte-identiques (meme SHA-256). RECLASSEMENT (decision utilisateur 30/12, revision 4) : datasets INDEPENDANTS non comparables A/B — derive d'inputs prouvee entre les builds (voir ab_status) ; seule la variante strict est le dataset 24h de reference.",
   "revision_history": [
     {
       "revision": 1,
@@ -16,6 +16,10 @@
     {
       "revision": 3,
       "note": "Correction de vocabulaire (revue JEV) : la grâce 24 h court après la FIN du match (seuil = début + durée + 24 h, post_match_grace_ms), pas après le début — accepted_leakage et description corrigés. Aucun changement d'artefacts, de split ou de références."
+    },
+    {
+      "revision": 4,
+      "note": "Reclassement (decision utilisateur 30/12) : les deux variantes sont des datasets INDEPENDANTS non comparables A/B (derive d'inputs prouvee entre les builds, voir bloc ab_status). Seule la variante strict constitue le dataset 24h de reference ; rebuilds 24h futurs strict-only. Artefacts, split et references inchanges."
     }
   ],
   "row_count": 51969,
@@ -760,6 +764,13 @@
       }
     }
   },
+  "ab_status": {
+    "controlled_ab": false,
+    "status": "datasets independants non comparables A/B (decision utilisateur 30/12, revision 4)",
+    "reason": "Derive d'inputs prouvee entre les deux builds (raw live a ~15 h d'ecart, lag de collecte p50 ~9 h / max ~24,5 h) : 151 colonnes hors snapshots differentes, 24 458/51 969 lignes (47,1 %) touchees, dont 100 % des matchs du 29/12, 22,2 % du 28/12, 2,4 % du 27/12. verify_ab_isolation.py exit 1. Diagnostic : data/processed/ab_24h_isolation_diagnostic.json SHA-256 b9a32ecb7f2a1aab4843259106fdb1253e3827ce7f403aef0c10e8813b976c19.",
+    "reference_variant": "strict",
+    "usage_policy": "Seule la variante strict constitue le dataset 24h de reference (rebuilds 24h futurs strict-only, qui se complete au fur et a mesure de la collecte). grace24h est conservee pour reference/reproductibilite et ne doit pas etre comparee metrique a metrique avec strict. Les champs usage/snapshot_policy du contrat ab_loader sont conserves pour compatibilite loader uniquement."
+  },
   "required_mapping_columns": [
     "match_id",
     "game_creation_timestamp",
@@ -774,7 +785,7 @@
     "diff_rank_score_mean"
   ],
   "provenance": {
-    "manifest_generated_at_utc": "2026-12-30T13:24:11.133389+00:00",
+    "manifest_generated_at_utc": "2026-12-30T13:40:29.105172+00:00",
     "population": "Matchs soloQ collectes en mode 24 h glissant (ere mtime >= 2026-12-27, age a la collecte <= 26 h), periode de jeu 2026-12-27T15:34:54Z -> 2026-12-29T19:44:30Z, patch unique 16.24, 14 regions.",
     "pairing": "Sidecars grace/strict byte-identiques (cmp exit 0 + SHA-256 identique) ; restrict fail-fast 51969/427611 exact au build strict.",
     "grace_build": {
@@ -793,7 +804,7 @@
     "builder_script": "scripts/build_dataset_24h.py (commit 328eb02) + scripts/build_jev_dataset.py",
     "features_identity": "Liste des 290 features identique au manifeste A/B configs/jev_ab_20261229.json (verifiee sur les deux variantes par les scans de coverage)."
   },
-  "notes": "Split temporel positionnel sans shuffle, monotonie verifiee par ab_loader sur l'univers complet avant decoupage (frontiere 44174 incluse). grace24h=development, strict=confirmation ; metriques par sous-groupes de couverture obligatoires. Ce manifeste remplace la revision 1 (incompatible ab_loader).",
+  "notes": "Split temporel positionnel sans shuffle, monotonie verifiee par ab_loader sur l'univers complet avant decoupage (frontiere 44174 incluse). grace24h=development, strict=confirmation ; metriques par sous-groupes de couverture obligatoires. Ce manifeste remplace la revision 1 (incompatible ab_loader). Depuis la revision 4 : pair reclassé en datasets INDEPENDANTS non comparables A/B (voir ab_status) — ne pas comparer grace24h et strict metrique a metrique ; dataset 24h de reference = strict uniquement.",
   "coverage_definitions": {
     "any_real_rank": "Blue/red/diff rank_score_mean all finite and max(blue_rank_score_mean, red_rank_score_mean) > 0",
     "both_coverage_positive": "blue_pre_match_coverage > 0 and red_pre_match_coverage > 0",

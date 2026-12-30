@@ -72,6 +72,26 @@ def test_manifeste_grace_documentee_apres_la_fin_du_match() -> None:
     assert "fin du match" in description
 
 
+def test_manifeste_reclassement_datasets_independants() -> None:
+    """Verrou décision utilisateur 30/12 : pair 24h reclassé en datasets indépendants.
+
+    La dérive d'inputs entre les deux builds est prouvée (verify_ab_isolation
+    exit 1, 151 colonnes hors snapshots, 47,1 % des lignes) : le manifeste doit
+    l'interdire explicitement comme A/B contrôlée et désigner strict comme
+    dataset 24h de référence.
+    """
+    manifest = load_ab_manifest(COMMITTED_MANIFEST)
+    status = manifest["ab_status"]
+    assert status["controlled_ab"] is False
+    assert status["reference_variant"] == "strict"
+    assert "independants" in status["status"].lower().replace("é", "e")
+    assert (
+        "b9a32ecb7f2a1aab4843259106fdb1253e3827ce7f403aef0c10e8813b976c19"
+        in status["reason"]
+    )
+    assert "ne doit pas" in status["usage_policy"].lower()
+
+
 def _fake_manifest() -> dict:
     return {
         "dataset_id": "fake",

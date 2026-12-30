@@ -199,10 +199,18 @@ def main(argv: list[str] | None = None) -> int:
     report_path = args.report_out or (
         args.registry_dir / f"validate_24h_loader_compat-{stamp}_report.json"
     )
+    try:
+        revision = json.loads(args.manifest.read_text(encoding="utf-8")).get(
+            "revision", "?"
+        )
+    except (OSError, json.JSONDecodeError):
+        revision = "?"
     exit_code = 1
     with track_job(
         script="validate_24h_loader_compat",
-        objective="Validation full-stream loader du pair 24h (manifeste revision 2)",
+        objective=(
+            f"Validation full-stream loader du pair 24h (manifeste revision {revision})"
+        ),
         launched_by=args.launched_by,
         registry_dir=args.registry_dir,
     ) as job:

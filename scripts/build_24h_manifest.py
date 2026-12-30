@@ -3,7 +3,15 @@
 Le pair 24 h contient deux variantes sur exactement les mêmes ``match_id`` :
 ``grace24h`` (développement, fuite LP ±20-30 acceptée) et ``strict``
 (confirmation, snapshots strictement pré-match). Les sidecars des deux
-variantes sont byte-identiques (même SHA-256), ce qui prouve l'appariement.
+variantes sont byte-identiques (même SHA-256), ce qui prouve l'appariement
+des IDs.
+
+**Reclassement (révision 4, décision utilisateur 30/12)** : les deux builds
+ayant tourné sur le raw live à ~15 h d'écart, une dérive d'inputs est prouvée
+(151 colonnes hors snapshots différentes, 47,1 % des lignes) — les deux
+variantes sont des **datasets indépendants non comparables A/B**. Seule la
+variante ``strict`` constitue le dataset 24 h de référence ; ``grace24h`` est
+conservée pour référence. Le bloc ``ab_status`` du manifeste le documente.
 
 Le manifeste produit satisfait le contrat de
 :func:`src.feature_engineering.ab_loader.validate_ab_manifest` :
@@ -144,14 +152,17 @@ def build_manifest() -> dict:
 
     manifest = {
         "manifest_version": 1,
-        "revision": 3,
+        "revision": 4,
         "dataset_id": "jev_24h_20261229",
         "description": (
             "Pair 24h soloQ (queue 420) : memes 51 969 match_id dans les deux variantes, "
             "collectes en mode --max-match-age-hours 24 (matchs joues il y a <= 24 h au moment "
             "de la collecte, ere >= 2026-12-27). grace24h = developpement (grâce 24 h "
             "apres la FIN du match, fuite LP +/-20-30 acceptee) ; strict = confirmation "
-            "(snapshots strictement pre-debut). Sidecars byte-identiques (meme SHA-256)."
+            "(snapshots strictement pre-debut). Sidecars byte-identiques (meme SHA-256). "
+            "RECLASSEMENT (decision utilisateur 30/12, revision 4) : datasets INDEPENDANTS "
+            "non comparables A/B — derive d'inputs prouvee entre les builds (voir ab_status) ; "
+            "seule la variante strict est le dataset 24h de reference."
         ),
         "revision_history": [
             {
@@ -177,6 +188,16 @@ def build_manifest() -> dict:
                     "du match (seuil = début + durée + 24 h, post_match_grace_ms), pas après "
                     "le début — accepted_leakage et description corrigés. Aucun changement "
                     "d'artefacts, de split ou de références."
+                ),
+            },
+            {
+                "revision": 4,
+                "note": (
+                    "Reclassement (decision utilisateur 30/12) : les deux variantes sont des "
+                    "datasets INDEPENDANTS non comparables A/B (derive d'inputs prouvee entre "
+                    "les builds, voir bloc ab_status). Seule la variante strict constitue le "
+                    "dataset 24h de reference ; rebuilds 24h futurs strict-only. Artefacts, "
+                    "split et references inchanges."
                 ),
             },
         ],
@@ -254,6 +275,29 @@ def build_manifest() -> dict:
                 p: strict_stats["subgroups"][p] for p in ("train", "validation")
             },
         },
+        "ab_status": {
+            "controlled_ab": False,
+            "status": (
+                "datasets independants non comparables A/B (decision utilisateur 30/12, "
+                "revision 4)"
+            ),
+            "reason": (
+                "Derive d'inputs prouvee entre les deux builds (raw live a ~15 h d'ecart, "
+                "lag de collecte p50 ~9 h / max ~24,5 h) : 151 colonnes hors snapshots "
+                "differentes, 24 458/51 969 lignes (47,1 %) touchees, dont 100 % des matchs "
+                "du 29/12, 22,2 % du 28/12, 2,4 % du 27/12. verify_ab_isolation.py exit 1. "
+                "Diagnostic : data/processed/ab_24h_isolation_diagnostic.json SHA-256 "
+                "b9a32ecb7f2a1aab4843259106fdb1253e3827ce7f403aef0c10e8813b976c19."
+            ),
+            "reference_variant": "strict",
+            "usage_policy": (
+                "Seule la variante strict constitue le dataset 24h de reference (rebuilds "
+                "24h futurs strict-only, qui se complete au fur et a mesure de la collecte). "
+                "grace24h est conservee pour reference/reproductibilite et ne doit pas etre "
+                "comparee metrique a metrique avec strict. Les champs usage/snapshot_policy "
+                "du contrat ab_loader sont conserves pour compatibilite loader uniquement."
+            ),
+        },
         "required_mapping_columns": list(ab["required_mapping_columns"]),
         "coverage_columns": list(ab["coverage_columns"]),
         "provenance": {
@@ -295,7 +339,10 @@ def build_manifest() -> dict:
             "Split temporel positionnel sans shuffle, monotonie verifiee par ab_loader sur "
             "l'univers complet avant decoupage (frontiere 44174 incluse). grace24h=development, "
             "strict=confirmation ; metriques par sous-groupes de couverture obligatoires. Ce "
-            "manifeste remplace la revision 1 (incompatible ab_loader)."
+            "manifeste remplace la revision 1 (incompatible ab_loader). Depuis la revision 4 : "
+            "pair reclassé en datasets INDEPENDANTS non comparables A/B (voir ab_status) — ne "
+            "pas comparer grace24h et strict metrique a metrique ; dataset 24h de reference = "
+            "strict uniquement."
         ),
     }
     if cov_defs:
